@@ -1,0 +1,21 @@
+[package]
+name = "zstd-codec-cpu"
+description = "Runtime CPU dispatch for portable and x86-64-v3 encoders and decoders from zstd-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["zstd", "zstandard", "compression", "simd", "avx2"]
+categories = ["compression"]
+
+[dependencies]
+zstd-codec.workspace = true
+
+[dev-dependencies]
+zstd.workspace = true
+
+[lints]
+workspace = true
