@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build
+        run: cargo +stable build --locked --workspace --all-targets --release
+      - name: Test
+        run: cargo +stable test --locked --workspace --release
+      - name: Test without std
+        run: cargo +stable test --locked -p zstd-codec --no-default-features --release
+      # Build the docs once for the docs.rs target.
+      - name: Build docs
+        if: matrix.runner == 'ubuntu-26.04'
+        run: cargo +stable doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Format
+        run: cargo +stable fmt --all -- --check
+      - name: Clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy without std
+        run: cargo +stable clippy --locked -p zstd-codec --no-default-features --all-targets -- -D warnings
+
+  no_std:
+    name: Build without std
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and bare-metal targets
+        run: rustup toolchain install stable --profile minimal --target x86_64-unknown-none --target thumbv7em-none-eabihf
+      - name: Build for x86-64
+        run: cargo +stable build --locked -p zstd-codec --no-default-features --target x86_64-unknown-none
+      - name: Build for Cortex-M
+        run: cargo +stable build --locked -p zstd-codec --no-default-features --target thumbv7em-none-eabihf
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.88
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Build
+        run: cargo +1.88.0 build --locked --workspace --lib
+      - name: Build without std
+        run: cargo +1.88.0 build --locked -p zstd-codec --no-default-features --lib
+
+  long-test:
+    name: Long randomized encoder test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Test
+        run: cargo +stable test --locked --release -p zstd-codec --test encode -- --ignored --exact random_long
