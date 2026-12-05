@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["zstd-codec", "zstd-codec-cpu"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/wallix/zstd"
+authors = ["Vincent Vanackere <vvanackere@wallix.com>"]
+
+[workspace.dependencies]
+zstd-codec = { path = "zstd-codec", version = "0.1.0" }
+zstd = "0.14"
+
+# Tests run the codec over megabytes; unoptimized they take minutes.
+[profile.test]
+opt-level = 3
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

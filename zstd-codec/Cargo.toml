@@ -1,0 +1,25 @@
+[package]
+name = "zstd-codec"
+description = "Dependency-free, safe Rust Zstandard encoder and decoder with deterministic output and dictionary training"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../README.md"
+keywords = ["zstd", "zstandard", "compression", "decompression", "dictionary"]
+categories = ["compression", "encoding"]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+# The reference C library, for differential tests only.
+[dev-dependencies]
+zstd.workspace = true
+
+[lints]
+workspace = true
