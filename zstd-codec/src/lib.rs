@@ -538,6 +538,27 @@ const fn templates<const N: usize, const MASKS: usize>(kind: usize) -> [Sym<MASK
     t
 }
 
+/// The alphabet of `kind`, padded with blank entries to any byte.
+fn padded<const MASKS: usize>(kind: usize) -> Option<&'static [Sym<MASKS>; 256]> {
+    const fn pad<const N: usize, const MASKS: usize>(kind: usize) -> [Sym<MASKS>; 256] {
+        let t = templates::<N, MASKS>(kind);
+        let mut p = [Sym::ZERO; 256];
+        let mut s = 0;
+        while s < N {
+            p[s] = t[s];
+            s += 1;
+        }
+        p
+    }
+    Some(match kind {
+        LL => &const { pad::<36, MASKS>(LL) },
+        OF => &const { pad::<32, MASKS>(OF) },
+        ML => &const { pad::<53, MASKS>(ML) },
+        PLAIN => &const { templates::<256, MASKS>(PLAIN) },
+        _ => return None,
+    })
+}
+
 fn alphabet<const MASKS: usize>(kind: usize) -> Option<&'static [Sym<MASKS>]> {
     Some(match kind {
         LL => &const { templates::<36, MASKS>(LL) },
@@ -619,8 +640,12 @@ fn build_fse<const MASKS: usize>(
     if size > tab.len() || size > 512 || counts.len() > 256 {
         return None;
     }
+    // Every symbol with a count is in the alphabet, so the padding is never read.
+    if counts.len() > alphabet::<MASKS>(kind)?.len() {
+        return None;
+    }
     let mut next = [0u16; 256];
-    let proto = alphabet::<MASKS>(kind)?;
+    let proto = padded::<MASKS>(kind)?;
     let mut syms = [0u8; 512];
     let mut high = size;
     for (s, &c) in counts.iter().enumerate() {
@@ -635,19 +660,40 @@ fn build_fse<const MASKS: usize>(
             next[s] = c as u16;
         }
     }
+    let mask = size - 1;
     let step = (size >> 1) + (size >> 3) + 3;
     let mut pos = 0usize;
-    for (s, &c) in counts.iter().enumerate() {
-        for _ in 0..c.max(0) {
-            *syms.get_mut(pos)? = s as u8;
-            pos = (pos + step) & (size - 1);
-            // The counts leave room below `high`, or the final check fails.
-            let mut guard = 0;
-            while pos >= high {
-                pos = (pos + step) & (size - 1);
-                guard += 1;
-                if guard > size {
-                    return None;
+    if high == size {
+        // Without counts of -1 no position is reserved: lay the symbols out in order,
+        // eight at a time, then deal them out.
+        let mut spread = [0u8; 512 + 8];
+        let mut at = 0;
+        for (s, &c) in counts.iter().enumerate() {
+            let c = c.max(0) as usize;
+            let mut i = 0;
+            while i < c {
+                *spread.get_mut(at + i..at + i + 8)?.first_chunk_mut()? = [s as u8; 8];
+                i += 8;
+            }
+            at += c;
+        }
+        for &x in &spread[..size] {
+            syms[pos & 511] = x;
+            pos = (pos + step) & mask;
+        }
+    } else {
+        for (s, &c) in counts.iter().enumerate() {
+            for _ in 0..c.max(0) {
+                *syms.get_mut(pos)? = s as u8;
+                pos = (pos + step) & mask;
+                // The counts leave room below `high`, or the final check fails.
+                let mut guard = 0;
+                while pos >= high {
+                    pos = (pos + step) & mask;
+                    guard += 1;
+                    if guard > size {
+                        return None;
+                    }
                 }
             }
         }
@@ -655,11 +701,11 @@ fn build_fse<const MASKS: usize>(
     if pos != 0 {
         return None;
     }
-    for (e, &s) in tab.iter_mut().zip(&syms[..size]) {
-        let s = s as usize;
-        let n = next[s] as u32;
-        next[s] += 1;
-        if n == 0 || n >= 2 * size as u32 {
+    for (e, &s) in tab.get_mut(..size)?.iter_mut().zip(&syms[..size]) {
+        let n = next[s as usize] as u32;
+        next[s as usize] += 1;
+        // One comparison for 0 < n < 2 * size.
+        if n.wrapping_sub(1) >= 2 * size as u32 - 1 {
             return None;
         }
         let nbits = log - (31 - n.leading_zeros());
@@ -667,7 +713,7 @@ fn build_fse<const MASKS: usize>(
             next: ((n << nbits) - size as u32) as u16,
             state_mask: [(1u16 << nbits) - 1; MASKS],
             nbits: nbits as u8,
-            ..*proto.get(s)?
+            ..proto[s as usize]
         };
     }
     Some(())
