@@ -943,17 +943,6 @@ impl Stream {
         self.bits = b;
     }
 
-    /// Five symbols from each of two streams, interleaved.
-    #[inline(always)]
-    fn five2(s: &mut Stream, t: &mut Stream, tab: &HufTab, o: &mut [u8; 5], p: &mut [u8; 5]) {
-        let (mut a, mut b) = (s.bits, t.bits);
-        for (x, y) in o.iter_mut().zip(p) {
-            *x = tab.symbol(&mut a);
-            *y = tab.symbol(&mut b);
-        }
-        (s.bits, t.bits) = (a, b);
-    }
-
     /// Unread bits of the stream that starts at `data[start]`, if it was not overrun.
     fn unread(&self, start: usize) -> Option<usize> {
         ((self.ip + 8) * 8).checked_sub(self.bits.trailing_zeros() as usize + start * 8)
@@ -1017,22 +1006,29 @@ fn huf4<const SHIFT: bool>(tab: &HufTab, src: &[u8], dst: &mut [u8]) -> Option<(
         let mut s1 = Stream::new(data, bounds[2])?;
         let mut s2 = Stream::new(data, bounds[3])?;
         let mut s3 = Stream::new(data, bounds[4])?;
+        let mut n = 0;
         for [o0, o1, o2, o3] in four_chunks([d0, d1, d2, d3]) {
             // The first stream runs out of bytes to load before its last symbols, which
             // the checked loop decodes.
-            if !(s0.refill::<SHIFT>(data) && s1.refill::<SHIFT>(data)) {
+            if !(s0.refill::<SHIFT>(data)
+                && s1.refill::<SHIFT>(data)
+                && s2.refill::<SHIFT>(data)
+                && s3.refill::<SHIFT>(data))
+            {
                 break;
             }
-            Stream::five2(&mut s0, &mut s1, tab, o0, o1);
-            done[0] += 5;
-            done[1] += 5;
-            if !(s2.refill::<SHIFT>(data) && s3.refill::<SHIFT>(data)) {
-                break;
+            // One symbol from each stream in turn keeps four lookup chains in flight.
+            let mut b = [s0.bits, s1.bits, s2.bits, s3.bits];
+            for k in 0..5 {
+                o0[k] = tab.symbol(&mut b[0]);
+                o1[k] = tab.symbol(&mut b[1]);
+                o2[k] = tab.symbol(&mut b[2]);
+                o3[k] = tab.symbol(&mut b[3]);
             }
-            Stream::five2(&mut s2, &mut s3, tab, o2, o3);
-            done[2] += 5;
-            done[3] += 5;
+            [s0.bits, s1.bits, s2.bits, s3.bits] = b;
+            n += 5;
         }
+        done = [n; 4];
         for (k, s) in [s0, s1, s2, s3].iter().enumerate() {
             bitpos[k] = s.unread(bounds[k])?;
         }
