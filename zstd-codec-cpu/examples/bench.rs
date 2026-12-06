@@ -4,6 +4,7 @@
 //!
 //! Each file is one chunk. `BENCH_REPS` (default 5) sets the timed passes; each speed
 //! is the best pass, in MB/s (10^6 bytes) of uncompressed data, on one thread.
+//! `BENCH_DECODE=1` prints only the decode columns of the first table.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -86,6 +87,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    let decode_only = std::env::var_os("BENCH_DECODE").is_some();
     let paths = files(std::env::args().skip(1));
     assert!(
         !paths.is_empty(),
@@ -120,7 +122,9 @@ fn main() {
         for level in [Level::Fast, Level::Light] {
             let mut enc = zstd_codec_cpu::encoder(level);
             let mut comp = Vec::new();
-            let te = best(reps, || comp = encode(&mut enc, &frames));
+            let te = best(if decode_only { 1 } else { reps }, || {
+                comp = encode(&mut enc, &frames)
+            });
             let mut dec = |d: &mut Decoder| {
                 best(reps, || {
                     for (c, f) in comp.iter().zip(&frames) {
@@ -146,6 +150,9 @@ fn main() {
                 mbs(raw, tl),
             );
         }
+        if decode_only {
+            continue;
+        }
         // libzstd level 1 for the encode comparison.
         let mut comp = Vec::new();
         let t = best(reps, || comp = lib_encode(&mut cctx, 1, &frames));
@@ -160,6 +167,9 @@ fn main() {
             mbs(raw, t),
             mbs(raw, td)
         ));
+    }
+    if decode_only {
+        return;
     }
     println!("\n| Frame size | Codec | Ratio | Encode | Decode |");
     println!("| --- | --- | ---: | ---: | ---: |");
