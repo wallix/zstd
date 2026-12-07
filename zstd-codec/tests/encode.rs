@@ -727,6 +727,50 @@ fn every_path_writes_the_same_frames() {
     }
 }
 
+/// A state writes a frame of one block as a new state does, whatever it wrote before:
+/// tables that are not cleared for each frame hold nothing that the next takes for its
+/// own, when the frames are alike and when their positions start over, after 16 MiB.
+#[test]
+fn frames_of_one_block_after_others() {
+    let mut rng = Rng(0x7AB1E);
+    let record = data(&mut rng, BLOCK, 4);
+    let inputs: Vec<Vec<u8>> = (0..12)
+        .map(|i| {
+            let mut s = record[..40_000 + 8_000 * i].to_vec();
+            for _ in 0..50 {
+                let at = rng.below(s.len());
+                s[at] ^= 1 + rng.below(255) as u8;
+            }
+            s
+        })
+        .collect();
+    let other = [data(&mut rng, 1000, 4), data(&mut rng, 300_000, 7)];
+    for level in LEVELS {
+        let want: Vec<Vec<u8>> = inputs
+            .iter()
+            .map(|s| {
+                let mut f = Vec::new();
+                Encoder::new(level).compress(s, &mut f);
+                f
+            })
+            .collect();
+        for mut enc in encoders(level) {
+            let mut f = Vec::new();
+            for round in 0..if level == Level::Better { 60 } else { 4 } {
+                for (i, s) in inputs.iter().enumerate() {
+                    f.clear();
+                    enc.compress(s, &mut f);
+                    assert!(f == want[i], "{level:?} round {round} input {i}");
+                }
+                if round % 6 > 3 {
+                    f.clear();
+                    enc.compress(&other[round % 2], &mut f);
+                }
+            }
+        }
+    }
+}
+
 /// A state abandoned in any frame writes the next one as a new state does, at either
 /// level, and an error of the sink is returned.
 #[cfg(feature = "std")]
@@ -896,8 +940,8 @@ fn golden() {
         (0x1f8, 0x542572a3a9d34fd6),
         (0x31c1, 0x2be2e9258545fde1),
         (0x31be, 0x7b349b01801b53bc),
-        (0x46ff, 0x9100f81addcebb23),
-        (0x46fc, 0xf95aaa9453fa489b),
+        (0x4702, 0x60aebd8608b36e05),
+        (0x46ff, 0x5a76bdfbc71aa6c1),
         (0x344a, 0x79924eade63753a9),
         (0x3447, 0x50896e39fd544b05),
         (0x31c5, 0xd662632c817acd19),

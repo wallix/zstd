@@ -2061,12 +2061,13 @@ const _: () = {
 /// match is given up for a long one that starts one byte later.
 ///
 /// The tables of a frame of several blocks have their full sizes; smaller ones belong
-/// to a frame of one block, whose positions need no `base`. `LOG` is the logarithm of
-/// the size of the short table, with a long one twice as large, or zero for tables of
-/// any size: the sizes that are most used are constants of their own loops.
+/// to a frame of one block, whose positions need no `base` unless its tables are `KEPT`
+/// from a frame to the next. `LOG` is the logarithm of the size of the short table,
+/// with a long one twice as large, or zero for tables of any size: the sizes that are
+/// most used are constants of their own loops.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn better<const LOG: u32, const V3: bool>(
+fn better<const LOG: u32, const KEPT: bool, const V3: bool>(
     buf: &[u8],
     start: usize,
     end: usize,
@@ -2094,8 +2095,15 @@ fn better<const LOG: u32, const V3: bool>(
     };
     // The bits of the product of eight bytes below bit 40 hash the first five, and
     // those below bit 32 the first four: matches of four bytes pay in short frames.
+    // Tables that are `KEPT` are not cleared for each frame, whose positions start after
+    // those of the frame before: an entry it left is too far to be a candidate. The
+    // high byte of `base` changes the tags, or it would pass for one as often as the
+    // frames are alike, and be refused by a test that nothing predicts.
+    let salt = if KEPT { base >> (32 - TAG_LOG) } else { 0 };
     let (sshift, lshift, base) = if LOG == full.short_log {
         (40 - LOG - TAG_LOG, 64 - full.long_log, base)
+    } else if KEPT {
+        (40 - LOG - TAG_LOG, 64 - SLOT_LOG, base)
     } else if short.len() <= BETTER_SHORT_FRAME {
         (32 - short.len().ilog2() - TAG_LOG, 64 - SLOT_LOG, 0)
     } else {
@@ -2109,7 +2117,7 @@ fn better<const LOG: u32, const V3: bool>(
         (
             (hs >> TAG_LOG) as usize & smask,
             (x >> lshift) as usize & lmask,
-            entry(pos, hs),
+            entry(pos, hs) ^ salt,
         )
     };
     let mut reps = p.reps;
@@ -2621,6 +2629,7 @@ struct Kernels {
     better: FindBetter,
     better_half: FindBetter,
     better_full: FindBetter,
+    better_kept: FindBetter,
     best: FindBest,
     best_full: FindBest,
     sequences: WriteSeqs,
@@ -2633,9 +2642,10 @@ impl Kernels {
         fast_small: fast::<_, false>,
         fast_window: fast::<_, false>,
         light: light::<false>,
-        better: better::<0, false>,
-        better_half: better::<BETTER_HALF, false>,
-        better_full: better::<BETTER_FULL, false>,
+        better: better::<0, false, false>,
+        better_half: better::<BETTER_HALF, true, false>,
+        better_full: better::<BETTER_FULL, false, false>,
+        better_kept: better::<BETTER_FULL, true, false>,
         best: |buf, start, end, base, window, rows, parsed| {
             best::<false>(buf, start, end, base, window, rows, parsed, candidates)
         },
@@ -2659,6 +2669,16 @@ struct Core {
     /// Table sizes of the current frame.
     short_log: u32,
     long_log: u32,
+    /// The position after the last frame of [`Level::Better`] whose entries are left in
+    /// the tables, one of more than 32 KiB in one block, and how much of each table holds
+    /// nothing later: a frame that starts there finds every entry too far to be its own,
+    /// and clears nothing. Zero if the tables may hold anything.
+    epoch: u32,
+    kept: [usize; 2],
+    /// Changes with each such frame.
+    salt: u8,
+    /// Where the frame starts, zero or the epoch it found under its salt.
+    origin: u32,
     reps: [u32; 3],
     seqs: Vec<Seq>,
     lits: Vec<u8>,
@@ -2691,6 +2711,10 @@ impl Core {
             long: Vec::new(),
             short_log: 0,
             long_log: 0,
+            epoch: 0,
+            kept: [0; 2],
+            salt: 0,
+            origin: 0,
             reps: [1, 4, 8],
             seqs: Vec::new(),
             lits: Vec::new(),
@@ -2748,7 +2772,11 @@ impl Core {
             (Level::Better, log) => roomy(log, 0),
             (_, log) => fit(log),
         };
-        if rows {
+        self.origin = 0;
+        if let (Some(len), Level::Better, true) = (only, self.level, self.short_log >= BETTER_HALF)
+        {
+            self.keep(len);
+        } else if rows {
             let n = 1usize << self.short_log;
             if self.rows.len() < n {
                 self.rows.resize(n, Row::EMPTY);
@@ -2761,6 +2789,7 @@ impl Core {
             }
             self.positions16[..n].fill(0);
         } else {
+            self.epoch = 0;
             self.reserve_positions16();
             for (t, log) in [
                 (&mut self.short, self.short_log),
@@ -2775,6 +2804,40 @@ impl Core {
         }
         self.reps = [1, 4, 8];
         self.ent.reset();
+    }
+
+    /// Starts a frame of `len` bytes, in one block, after the entries that the tables
+    /// hold, rather than clearing six bytes of them per byte of input.
+    #[inline(never)]
+    fn keep(&mut self, len: usize) {
+        // Positions are of 24 bits: the tables are cleared when all have been used, or
+        // when another kind of frame wrote to them.
+        if self.epoch == 0 || self.epoch as usize + len > 1 << 24 {
+            self.epoch = 1;
+            self.kept = [0; 2];
+        }
+        self.reserve_positions16();
+        for ((t, log), kept) in [
+            (&mut self.short, self.short_log),
+            (&mut self.long, self.long_log),
+        ]
+        .into_iter()
+        .zip(&mut self.kept)
+        {
+            let n = if log == 0 { 0 } else { 1usize << log };
+            if t.len() < n {
+                t.resize(n, 0);
+            }
+            if *kept < n {
+                t[*kept..n].fill(0);
+                *kept = n;
+            }
+        }
+        // The entries left by another frame seldom have the tags of this one, even
+        // those of the same bytes.
+        self.salt = self.salt.wrapping_add(1);
+        self.origin = self.epoch | u32::from(self.salt) << 24;
+        self.epoch += len as u32;
     }
 
     /// At [`Level::Fast`], room for the direct table of a frame no larger than this one,
@@ -2797,6 +2860,7 @@ impl Core {
         self.short_log = fit(k.short_log);
         self.long_log = fit(k.long_log);
         self.use_positions16 = false;
+        (self.epoch, self.origin) = (0, 0);
         self.reserve_positions16();
         for (t, log) in [
             (&mut self.short, self.short_log),
@@ -2971,10 +3035,12 @@ impl Core {
             let short = &mut self.short[..1 << self.short_log];
             let long = &mut self.long[..1 << self.long_log];
             let find = match self.short_log {
+                BETTER_FULL if self.origin != 0 => self.kernels.better_kept,
                 BETTER_FULL => self.kernels.better_full,
                 BETTER_HALF => self.kernels.better_half,
                 _ => self.kernels.better,
             };
+            let base = base.wrapping_add(self.origin);
             find(buf, start, end, base, window, short, long, &mut p)
         };
         if self.level != Level::Light || dict.is_some() || p.nseqs != 0 {
@@ -3164,13 +3230,22 @@ impl Encoder {
                     light::<true>(buf, start, end, base, window, table, parsed)
                 },
                 better: |buf, start, end, base, window, short, long, parsed| {
-                    better::<0, true>(buf, start, end, base, window, short, long, parsed)
+                    better::<0, false, true>(buf, start, end, base, window, short, long, parsed)
                 },
                 better_half: |buf, start, end, base, window, short, long, parsed| {
-                    better::<BETTER_HALF, true>(buf, start, end, base, window, short, long, parsed)
+                    better::<BETTER_HALF, true, true>(
+                        buf, start, end, base, window, short, long, parsed,
+                    )
                 },
                 better_full: |buf, start, end, base, window, short, long, parsed| {
-                    better::<BETTER_FULL, true>(buf, start, end, base, window, short, long, parsed)
+                    better::<BETTER_FULL, false, true>(
+                        buf, start, end, base, window, short, long, parsed,
+                    )
+                },
+                better_kept: |buf, start, end, base, window, short, long, parsed| {
+                    better::<BETTER_FULL, true, true>(
+                        buf, start, end, base, window, short, long, parsed,
+                    )
                 },
                 best: |buf, start, end, base, window, rows, parsed| {
                     best::<false>(
