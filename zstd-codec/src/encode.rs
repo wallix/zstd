@@ -2140,16 +2140,19 @@ fn better<const LOG: u32, const V3: bool>(
 const ROW: usize = 16;
 /// Bytes hashed by the best level.
 const BEST_BYTES: u32 = 5;
-/// Candidates checked in a row, starting with the nearest.
-const BEST_TRIES: u32 = 8;
+/// Candidates checked in a row, starting with the nearest: where no match is held, and
+/// where one is.
+const BEST_TRIES: [u32; 2] = [8, 8];
+/// Likewise in a frame of one block.
+const BEST_BLOCK_TRIES: [u32; 2] = [8, 8];
 /// The largest frame whose rows are searched whole, and hold 8 bytes of input each
 /// where those of a larger frame of one block hold 16: a short frame has few matches
 /// to find, and each is a larger part of it.
 const BEST_SHORT_FRAME: usize = 16 << 10;
 /// A match this long is taken without looking for a better one after it.
 const BEST_ENOUGH: usize = 48;
-/// Bytes a later match may be shorter by and still be worth more, at the very most.
-const BEST_SLACK: usize = 7;
+/// What a match must be worth more than the one held, for each byte it starts later.
+const BEST_LATE: i64 = 4;
 /// Positions before a match's end that are entered in the table.
 const BEST_INSERT: usize = 384;
 
@@ -2178,121 +2181,90 @@ impl Row {
         self.tags[i] = tag;
         self.positions[i] = pos;
     }
+}
 
-    /// A bit per entry that may hold `tag`, the newest lowest. Every entry that holds it
-    /// has its bit; one above it in its half may have one too.
-    #[inline(always)]
-    fn tagged(&self, tag: u8) -> u32 {
-        const ONES: u64 = 0x0101_0101_0101_0101;
-        let (halves, _) = self.tags.as_chunks::<8>();
-        let mut bits = 0u32;
-        for (i, half) in halves.iter().enumerate() {
-            let x = u64::from_le_bytes(*half) ^ (u64::from(tag) * ONES);
-            let zero = x.wrapping_sub(ONES) & !x & (ONES << 7);
-            // The top bit of each byte, gathered in one byte.
-            bits |= (((zero >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32) << (8 * i);
-        }
-        let head = u32::from(self.head) % ROW as u32;
-        (bits >> head | bits << (ROW as u32 - head)) & 0xFFFF
+/// A bit per tag that is `tag`, the first lowest.
+#[inline(always)]
+fn tagged(tags: &[u8; ROW], tag: u8) -> u16 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let (halves, _) = tags.as_chunks::<8>();
+    let mut bits = 0u16;
+    for (i, half) in halves.iter().enumerate() {
+        let x = u64::from_le_bytes(*half) ^ (u64::from(tag) * ONES);
+        // The top bit of each byte that is zero, then all of them in one byte.
+        let zero = !(((x & LOW) + LOW) | x | LOW);
+        bits |= (((zero >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16) << (8 * i);
     }
+    bits
+}
+
+/// A bit per entry of `row` that holds `tag`, the newest lowest, and those of them not
+/// to look at: all but the `tries` newest.
+#[inline(always)]
+fn candidates(row: &Row, tag: u8, tries: u32) -> (u32, u32) {
+    let bits = u32::from(tagged(&row.tags, tag).rotate_right(u32::from(row.head)));
+    let mut rest = 0;
+    if tries < ROW as u32 {
+        rest = bits;
+        for _ in 0..tries {
+            rest &= rest.wrapping_sub(1);
+        }
+    }
+    (bits, rest)
+}
+
+/// As [`candidates`], with the instructions of the CPU.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "sse2,bmi2")]
+#[inline]
+fn candidates_v3(row: &Row, tag: u8, tries: u32) -> (u32, u32) {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_movemask_epi8, _mm_set_epi64x, _mm_set1_epi8, _pdep_u32,
+    };
+    let (halves, _) = row.tags.as_chunks::<8>();
+    let all = _mm_set_epi64x(i64::from_le_bytes(halves[1]), i64::from_le_bytes(halves[0]));
+    let bits = _mm_movemask_epi8(_mm_cmpeq_epi8(all, _mm_set1_epi8(tag as i8))) as u16;
+    let bits = u32::from(bits.rotate_right(u32::from(row.head)));
+    // The lowest bits set, as many as there are tries.
+    (_pdep_u32((1 << tries) - 1, bits), 0)
 }
 
 /// The table of the best level.
 struct Rows<'a> {
     rows: &'a mut [Row],
-    /// Positions below this are entered.
-    next: usize,
-    /// Candidates checked in a row that is not of the full table.
-    tries: u32,
+    /// Candidates checked in a row that is not of the full table: [`BEST_TRIES`].
+    tries: [u32; 2],
 }
 
-impl Rows<'_> {
-    /// The full table takes the high bits of the hash for the row and its tag.
-    #[inline(always)]
-    fn hash<const FULL: bool>(word: u64) -> u32 {
-        let h = hash(word, BEST_BYTES);
-        if FULL {
-            h >> (SLOT_LOG - Level::Best.params().short_log)
-        } else {
-            h
-        }
+/// The hash of the best level: the full table takes its high bits for the row and tag.
+#[inline(always)]
+fn best_hash<const FULL: bool>(word: u64) -> u32 {
+    let h = hash(word, BEST_BYTES);
+    if FULL {
+        h >> (SLOT_LOG - Level::Best.params().short_log)
+    } else {
+        h
     }
+}
 
-    /// Reads the row of hash `h` for nothing but to have it in the cache by the time it
-    /// is searched: the search of a position waits for its row, and for nothing before.
-    #[inline(always)]
-    fn touch(&self, h: u32) {
-        if let Some(row) = self.rows.get(slot(h) & self.rows.len().wrapping_sub(1)) {
-            core::hint::black_box(row.tags[0] ^ row.head);
-        }
+/// Reads the row of hash `h` for nothing but to have it in the cache by the time it is
+/// searched: the search of a position waits for its row, and for nothing before.
+#[inline(always)]
+fn best_touch(rows: &[Row], h: u32) {
+    if let Some(row) = rows.get(slot(h) & rows.len().wrapping_sub(1)) {
+        core::hint::black_box(row.tags[0] ^ row.head);
     }
+}
 
-    /// Enters the positions from `next` to `to`, `to` excluded, which have eight bytes.
-    #[inline(always)]
-    fn insert<const FULL: bool>(&mut self, data: &[u8], base: u32, to: usize) {
-        let mask = self.rows.len().wrapping_sub(1);
-        for q in self.next.max(to.saturating_sub(BEST_INSERT))..to {
-            let h = Self::hash::<FULL>(rd64(data, q));
-            self.rows[slot(h) & mask].push(base.wrapping_add(q as u32), h as u8);
-        }
-        self.next = self.next.max(to);
-    }
-
-    /// Enters `at`, and returns the longest match of over `min` bytes among the
-    /// positions of its row within `window`, the nearest of those: its length and offset.
-    /// A position never entered, or entered 4 GiB before, is a candidate like another:
-    /// the bytes decide.
-    #[inline(always)]
-    fn find<const FULL: bool>(
-        &mut self,
-        data: &[u8],
-        base: u32,
-        at: usize,
-        window: usize,
-        min: usize,
-    ) -> Option<(usize, usize)> {
-        let v = rd64(data, at);
-        let h = Self::hash::<FULL>(v);
-        let pos = base.wrapping_add(at as u32);
-        let mask = self.rows.len().wrapping_sub(1);
-        // The row is fetched while the positions before it are entered, and that of the
-        // next position, the likeliest to be searched after this one, during this search.
-        if self.next < at {
-            self.touch(h);
-        }
-        self.insert::<FULL>(data, base, at);
-        if let Some(w) = data.get(at + 1..at + 9) {
-            self.touch(Self::hash::<FULL>(rd64(w, 0)));
-        }
-        let row = &mut self.rows[slot(h) & mask];
-        let head = row.head as usize;
-        let mut found = None;
-        let mut best = min;
-        let mut bits = row.tagged(h as u8);
-        let mut tries = if FULL { BEST_TRIES } else { self.tries };
-        while bits != 0 && tries != 0 {
-            tries -= 1;
-            let i = (head + bits.trailing_zeros() as usize) % ROW;
-            bits &= bits - 1;
-            let d = pos.wrapping_sub(row.positions[i]) as usize;
-            let m = at.wrapping_sub(d);
-            // A longer match agrees at the byte the best one stops at.
-            if m >= at
-                || d >= window
-                || data.get(at + best) != data.get(m + best)
-                || rd32(data, m) != v as u32
-            {
-                continue;
-            }
-            let len = 4 + common(data, m + 4, at + 4);
-            if len > best {
-                best = len;
-                found = Some((len, d));
-            }
-        }
-        row.push(pos, h as u8);
-        self.next = at + 1;
-        found
+/// Enters the positions `from..to`, which have eight bytes, but the last
+/// [`BEST_INSERT`] at most.
+#[inline(always)]
+fn best_enter<const FULL: bool>(rows: &mut [Row], data: &[u8], base: u32, from: usize, to: usize) {
+    let mask = rows.len().wrapping_sub(1);
+    for q in from.max(to.saturating_sub(BEST_INSERT))..to {
+        let h = best_hash::<FULL>(word(data, q));
+        rows[slot(h) & mask].push(base.wrapping_add(q as u32), h as u8);
     }
 }
 
@@ -2307,8 +2279,60 @@ fn worth(len: usize, off: usize, repeat: bool) -> i64 {
         }
 }
 
+/// A match at the first repeat offset.
+const FIRST: u8 = 0;
+/// A match at another repeat offset.
+const OTHER: u8 = 1;
+/// A match at a new offset.
+const NEW: u8 = 2;
+
+/// As [`worth`], for a match of one of the kinds above.
+#[inline(always)]
+fn gain(len: usize, off: usize, kind: u8) -> i64 {
+    4 * len as i64
+        - match kind {
+            FIRST => 0,
+            OTHER => 2,
+            _ => i64::from(highbit(off as u32)) + 4,
+        }
+}
+
+/// As [`rd64`], where `i` is below 2^32, for the search of [`Level::Best`]: one test
+/// tells that the bytes are there.
+#[inline(always)]
+fn word(b: &[u8], i: usize) -> u64 {
+    rd64(b, i as u32 as usize)
+}
+
+/// As [`word`], of four bytes.
+#[inline(always)]
+fn half(b: &[u8], i: usize) -> u32 {
+    rd32(b, i as u32 as usize)
+}
+
+/// As [`common`], out of line.
+#[inline(never)]
+fn common_far(buf: &[u8], a: usize, b: usize) -> usize {
+    common(buf, a, b)
+}
+
+/// Length of the common prefix of `buf[a..]` and `buf[b..]`, for `a < b`, where `v` is
+/// the eight bytes at `b`. Those are compared in place: longer matches are few.
+#[inline(always)]
+fn agree(buf: &[u8], a: usize, b: usize, v: u64) -> usize {
+    let d = word(buf, a) ^ v;
+    if d != 0 {
+        (d.trailing_zeros() >> 3) as usize
+    } else {
+        8 + common_far(buf, a + 8, b + 8)
+    }
+}
+
 /// As [`fast`], with the best of the candidates of a row at each position, and a match
-/// given up for a better one that starts one or two bytes later.
+/// given up for a better one that starts one or two bytes later. `candidates` is
+/// [`candidates`], or does as much.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn best<const FULL: bool>(
     buf: &[u8],
     start: usize,
@@ -2317,55 +2341,135 @@ fn best<const FULL: bool>(
     window: usize,
     rows: &mut Rows,
     p: &mut Parsed,
+    candidates: impl Fn(&Row, u8, u32) -> (u32, u32),
 ) -> usize {
-    let data = &buf[..end];
+    // Nothing before the window is looked at: positions are counted from where it
+    // starts, and fit in 32 bits.
+    let low = start.saturating_sub(window);
+    let data = &buf[low..end];
+    debug_assert!(data.len() <= u32::MAX as usize);
+    let (start, base) = (start - low, base.wrapping_add(low as u32));
     let mut anchor = start;
     let mut ip = start;
     let Some(limit) = data.len().checked_sub(9) else {
-        return anchor;
+        return low + anchor;
     };
-    // The last bytes of the block before, which had no eight bytes then.
-    rows.next = start.saturating_sub(7);
-    // The best match at `q`: the repeat offset, unless one of a row is worth more.
-    let look = |rows: &mut Rows, q: usize, rep: usize, anchor: usize, min: usize| {
-        let mut found = None;
-        let r = q.wrapping_sub(rep);
-        if q > anchor && r < q && rd32(data, r) == rd32(data, q) {
-            found = Some((4 + common(data, r + 4, q + 4), rep, true));
-        }
-        if let Some((len, off)) = rows.find::<FULL>(data, base, q, window, min)
-            && found.is_none_or(|(l, o, _)| worth(len, off, false) > worth(l, o, true))
-        {
-            found = Some((len, off, false));
-        }
-        found
-    };
-    while ip <= limit {
-        let rep = p.reps[0] as usize;
-        let Some((mut len, mut off, mut repeat)) = look(rows, ip, rep, anchor, 3) else {
-            ip += 1 + ((ip - anchor) >> (SKIP_LOG + 2));
-            continue;
-        };
-        let mut at = ip;
-        let mut tries = 0;
-        let mut q = at;
-        while tries < 2 && q < limit && len < BEST_ENOUGH {
-            q += 1;
-            tries += 1;
-            // Nothing much shorter is worth more, whatever its offset.
-            let min = len.saturating_sub(BEST_SLACK).max(3);
-            if let Some((l, o, r)) = look(rows, q, rep, anchor, min)
-                && worth(l, o, r) > worth(len, off, repeat) + 4 * (q - at) as i64
-            {
-                (at, len, off, repeat) = (q, l, o, r);
-                tries = 0;
+    let max_tries = if FULL { BEST_TRIES } else { rows.tries };
+    let rows = &mut *rows.rows;
+    let mask = rows.len().wrapping_sub(1);
+    // Positions below this are entered: all but the last bytes of the block before,
+    // which had no eight bytes then.
+    let mut next = start.saturating_sub(7);
+    'scan: while ip <= limit {
+        let reps = p.reps;
+        // The match to write, once one is found, and what it is worth.
+        let (mut at, mut len, mut off, mut kind) = (ip, 0usize, 0usize, NEW);
+        let mut value = 0i64;
+        let mut waited = 0;
+        let mut q = ip;
+        loop {
+            // The best match at `q`: one at a repeat offset, unless one of its row is
+            // worth more.
+            let v = word(data, q);
+            let (mut l, mut o, mut k) = (0usize, 0usize, NEW);
+            let mut g = i64::MIN;
+            for (i, rep) in reps.into_iter().enumerate() {
+                let rep = rep as usize;
+                // The first is no repeat offset right after a match.
+                if (i > 0 || q > anchor) && rep <= q {
+                    let d = word(data, q - rep) ^ v;
+                    if d as u32 == 0 {
+                        let rl = if d != 0 {
+                            (d.trailing_zeros() >> 3) as usize
+                        } else {
+                            8 + common_far(data, q - rep + 8, q + 8)
+                        };
+                        let rk = if i == 0 { FIRST } else { OTHER };
+                        if gain(rl, rep, rk) > g {
+                            (l, o, k) = (rl, rep, rk);
+                            g = gain(rl, rep, rk);
+                        }
+                    }
+                }
             }
+            let h = best_hash::<FULL>(v);
+            let pos = base.wrapping_add(q as u32);
+            // The row is fetched while the positions before it are entered, and that of
+            // the next position, the likeliest to be searched after this one, during
+            // this search.
+            if next < q {
+                best_touch(rows, h);
+                best_enter::<FULL>(rows, data, base, next, q);
+            }
+            best_touch(rows, best_hash::<FULL>(word(data, q + 1)));
+            let row = &mut rows[slot(h) & mask];
+            let head = usize::from(row.head);
+            // Nothing shorter than a repeat is worth more, nor than what the match held
+            // is worth at the nearest offset.
+            let mut over = if len == 0 {
+                l.max(3)
+            } else {
+                l.max(3)
+                    .max(((value + BEST_LATE * (q - at) as i64 + 4) >> 2).max(0) as usize)
+            };
+            // Offsets of the window that are in the block.
+            let reach = q.min(window - 1);
+            let (mut bits, rest) = candidates(row, h as u8, max_tries[usize::from(len != 0)]);
+            // A longer match agrees at the four bytes that end past the length to beat.
+            if q + over < data.len() {
+                let mut tail = half(data, q + over - 3);
+                while bits != rest {
+                    let i = (head + bits.trailing_zeros() as usize) % ROW;
+                    bits &= bits - 1;
+                    let d = pos.wrapping_sub(row.positions[i]) as usize;
+                    // A position never entered, or entered 4 GiB before, is a candidate
+                    // like another: the bytes decide.
+                    if d.wrapping_sub(1) >= reach {
+                        continue;
+                    }
+                    let m = q - d;
+                    if half(data, m + over - 3) != tail {
+                        continue;
+                    }
+                    let cl = agree(data, m, q, v);
+                    if cl <= over {
+                        continue;
+                    }
+                    // Farther candidates are worth less at this length.
+                    over = cl;
+                    if gain(cl, d, NEW) > g {
+                        (l, o, k) = (cl, d, NEW);
+                        g = gain(cl, d, NEW);
+                    }
+                    if q + over >= data.len() {
+                        break;
+                    }
+                    tail = half(data, q + over - 3);
+                }
+            }
+            row.push(pos, h as u8);
+            next = q + 1;
+            if l == 0 {
+                if len == 0 {
+                    ip += 1 + ((ip - anchor) >> (SKIP_LOG + 2));
+                    continue 'scan;
+                }
+            } else if len == 0 || g > value + BEST_LATE * (q - at) as i64 {
+                (at, len, off, kind) = (q, l, o, k);
+                value = g;
+                waited = 0;
+            }
+            if waited == 2 || q >= limit || len >= BEST_ENOUGH {
+                break;
+            }
+            q += 1;
+            waited += 1;
         }
         while at > anchor && at > off && data[at - 1] == data[at - 1 - off] {
             at -= 1;
             len += 1;
         }
-        p.seq(data, anchor, at, len, off, repeat);
+        p.seq(data, anchor, at, len, off, kind == FIRST);
         ip = at + len;
         anchor = ip;
         while ip <= limit {
@@ -2379,8 +2483,9 @@ fn best<const FULL: bool>(
             anchor = ip;
         }
     }
-    rows.insert::<FULL>(data, base, (limit + 1).min(end));
-    anchor
+    let to = limit + 1;
+    best_enter::<FULL>(rows, data, base, next.min(to), to);
+    low + anchor
 }
 
 // ---------------------------------------------------------------- frames
@@ -2402,6 +2507,7 @@ type WriteSeqs = fn(
 ) -> Option<(usize, Option<[u8; 3]>)>;
 type WriteHuf = fn(&[u32; 256], &[u8], &mut [u8]) -> Option<[usize; 4]>;
 type FindBetter = fn(&[u8], usize, usize, u32, usize, &mut [u32], &mut [u32], &mut Parsed) -> usize;
+type FindBest = fn(&[u8], usize, usize, u32, usize, &mut Rows, &mut Parsed) -> usize;
 type FindDict = fn(&dict::Reach, &[u8], usize, usize, &mut [u32], &mut [u32], &mut Parsed) -> usize;
 
 /// The loops an encoder was built for the CPU with.
@@ -2412,6 +2518,8 @@ struct Kernels {
     better: FindBetter,
     better_half: FindBetter,
     better_full: FindBetter,
+    best: FindBest,
+    best_full: FindBest,
     sequences: WriteSeqs,
     huffman: WriteHuf,
     dict: FindDict,
@@ -2425,6 +2533,12 @@ impl Kernels {
         better: better::<0, false>,
         better_half: better::<BETTER_HALF, false>,
         better_full: better::<BETTER_FULL, false>,
+        best: |buf, start, end, base, window, rows, parsed| {
+            best::<false>(buf, start, end, base, window, rows, parsed, candidates)
+        },
+        best_full: |buf, start, end, base, window, rows, parsed| {
+            best::<true>(buf, start, end, base, window, rows, parsed, candidates)
+        },
         sequences: Entropy::sequences::<false>,
         huffman: huf_streams,
         dict: dict::search,
@@ -2725,17 +2839,16 @@ impl Core {
         } else if self.level == Level::Best {
             let mut rows = Rows {
                 rows: &mut self.rows[..1 << self.short_log],
-                next: 0,
                 tries: if len <= BEST_SHORT_FRAME {
-                    ROW as u32
+                    [ROW as u32; 2]
                 } else {
-                    BEST_TRIES
+                    BEST_BLOCK_TRIES
                 },
             };
             let search = if self.short_log == Level::Best.params().short_log {
-                best::<true>
+                self.kernels.best_full
             } else {
-                best::<false>
+                self.kernels.best
             };
             search(buf, start, end, base, window, &mut rows, &mut p)
         } else if self.use_positions16 {
@@ -2958,6 +3071,30 @@ impl Encoder {
                 },
                 better_full: |buf, start, end, base, window, short, long, parsed| {
                     better::<BETTER_FULL, true>(buf, start, end, base, window, short, long, parsed)
+                },
+                best: |buf, start, end, base, window, rows, parsed| {
+                    best::<false>(
+                        buf,
+                        start,
+                        end,
+                        base,
+                        window,
+                        rows,
+                        parsed,
+                        |row, tag, tries| candidates_v3(row, tag, tries),
+                    )
+                },
+                best_full: |buf, start, end, base, window, rows, parsed| {
+                    best::<true>(
+                        buf,
+                        start,
+                        end,
+                        base,
+                        window,
+                        rows,
+                        parsed,
+                        |row, tag, tries| candidates_v3(row, tag, tries),
+                    )
                 },
                 sequences: |ent, s, stage, policy, out| {
                     ent.sequences::<true>(s, stage, policy, out)
