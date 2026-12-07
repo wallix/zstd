@@ -4,15 +4,15 @@
 It needs no C toolchain or dependencies and produces byte-stable output for the same input and settings.
 
 On the Silesia corpus with AVX2, `zstd-codec` performs on par overall with libzstd 1.6.0 (the C implementation).
-It decodes its `Fast` and `Light` frames faster than libzstd decodes the same frames at every tested frame size.
+It decodes its `FastDecode` and `Fast` frames faster than libzstd decodes the same frames at every tested frame size.
 On whole files, `Fast` and `Better` encode faster with slightly higher compression ratios than libzstd levels 1 and 3, respectively.
 `Best` encodes faster than level 9, with a 2.5% lower compression ratio (3.496 vs 3.587).
 
 | | `zstd-codec` | libzstd (the C library behind the `zstd` crate) |
 | --- | --- | --- |
 | Build | Rust only, unsafe code forbidden | C toolchain |
-| Retained decoder state (whole files) | 17.5 KiB (`Light`), 29.5–145.6 KiB (`Fast`) | 93.75 KiB (both) |
-| Decode speed (AVX2, MB/s, whole files) | 3563 (`Light`), 2072 (`Fast`) | 3231 (`Light`), 1929 (`Fast`) |
+| Retained decoder state (whole files) | 17.5 KiB (`FastDecode`), 29.5–145.6 KiB (`Fast`) | 93.75 KiB (both) |
+| Decode speed (AVX2, MB/s, whole files) | 3563 (`FastDecode`), 2072 (`Fast`) | 3231 (`FastDecode`), 1929 (`Fast`) |
 | Encode speed (AVX2, MB/s, 1 MiB frames) | 607 (`Fast`, ratio 2.891) | 604 (level 1, ratio 2.881) |
 | Output stability | Byte-identical across CPUs and 0.9.x releases | No byte-stability guarantee across releases |
 
@@ -78,8 +78,8 @@ implementation elsewhere. Import codec types such as `Level` and `Writer` from
 
 | Level | When to use it | Search window |
 | --- | --- | ---: |
+| `FastDecode` | Favor decode speed when larger frames are acceptable. Uses raw literals and longer matches. | 2 MiB |
 | `Fast` (default) | General-purpose, fast encoding with greedy matching. | 512 KiB |
-| `Light` | Favor decode speed when larger frames are acceptable. Uses raw literals and longer matches. | 2 MiB |
 | `Better` | Improve compression with a second hash table and one-byte lookahead. | 2 MiB |
 | `Best` | Favor compression ratio when more encoding time and memory are available. Searches multiple candidates per position. | 2 MiB |
 
@@ -130,12 +130,12 @@ Encoding, each row against the libzstd level closest in speed:
 
 | Frame size | Level | libzstd level | Ratio | libzstd ratio | Encode | libzstd encode |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
+| whole files | `FastDecode` | 1 | 2.454 | 2.894 | 582 | 570 |
 | whole files (avg 17.7 MB) | `Fast` | 1 | 2.910 | 2.894 | 605 | 570 |
-| whole files | `Light` | 1 | 2.454 | 2.894 | 582 | 570 |
+| 1 MiB | `FastDecode` | 1 | 2.354 | 2.881 | 607 | 604 |
 | 1 MiB | `Fast` | 1 | 2.891 | 2.881 | 607 | 604 |
-| 1 MiB | `Light` | 1 | 2.354 | 2.881 | 607 | 604 |
+| 64 KiB | `FastDecode` | 1 | 2.096 | 2.764 | 611 | 582 |
 | 64 KiB | `Fast` | 1 | 2.774 | 2.764 | 604 | 582 |
-| 64 KiB | `Light` | 1 | 2.096 | 2.764 | 611 | 582 |
 | whole files | `Better` | 3 | 3.223 | 3.205 | 375 | 344 |
 | whole files | `Best` | 9 | 3.496 | 3.587 | 86 | 71 |
 
@@ -143,12 +143,12 @@ Decoding, each row decoding the same `zstd-codec` frames with both libraries:
 
 | Frame size | Level | Decode (AVX2) | Decode (portable) | libzstd decode |
 | --- | --- | ---: | ---: | ---: |
+| whole files | `FastDecode` | 3563 | 3157 | 3231 |
 | whole files | `Fast` | 2072 | 1769 | 1929 |
-| whole files | `Light` | 3563 | 3157 | 3231 |
+| 1 MiB | `FastDecode` | 3757 | 3281 | 3384 |
 | 1 MiB | `Fast` | 2073 | 1760 | 1909 |
-| 1 MiB | `Light` | 3757 | 3281 | 3384 |
+| 64 KiB | `FastDecode` | 3817 | 3338 | 3523 |
 | 64 KiB | `Fast` | 1900 | 1630 | 1790 |
-| 64 KiB | `Light` | 3817 | 3338 | 3523 |
 
 These figures depend on the data.
 
@@ -157,7 +157,7 @@ To reproduce, run
 `BENCH_REPS` sets the number of passes and `BENCH_DECODE=1` measures only decoding.
 
 Across the 12 whole files, fresh slice decoders retained 29.5–145.6 KiB on `Fast`
-frames and 17.5 KiB on every `Light` frame. Libzstd 1.6.0 retained 93.75 KiB on
+frames and 17.5 KiB on every `FastDecode` frame. Libzstd 1.6.0 retained 93.75 KiB on
 every frame. These are `Decoder::size()` and `DCtx::sizeof()` after decoding
 the same frame into a caller-owned output slice. On a pledged 4 MiB prefix of
 the largest file, `Encoder::size()` was 0.80/1.40/3.27 MiB for `Fast`/`Better`/`Best`,

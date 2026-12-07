@@ -119,7 +119,7 @@ fn main() {
         ("64 KiB", Some(64 << 10)),
     ] {
         let frames = split(&chunks, size);
-        for level in [Level::Fast, Level::Light] {
+        for level in [Level::FastDecode, Level::Fast] {
             let mut enc = zstd_codec_cpu::encoder(level);
             let mut comp = Vec::new();
             let te = best(if decode_only { 1 } else { reps }, || {
@@ -198,7 +198,7 @@ fn main() {
 
     // Memory retained by fresh decoders after one whole-chunk frame each.
     println!();
-    for level in [Level::Fast, Level::Light] {
+    for level in [Level::FastDecode, Level::Fast] {
         let mut enc = zstd_codec_cpu::encoder(level);
         let comp = encode(&mut enc, &frames);
         let mut ours = Vec::new();

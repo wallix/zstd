@@ -19,14 +19,14 @@ const BLOCK: usize = 128 << 10;
 /// What the reference decoder accepts by default, and the readers of the callers.
 #[cfg(feature = "std")]
 const MAX_WINDOW: u64 = 1 << 27;
-const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::Light];
+const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::FastDecode];
 
 fn window(level: Level) -> usize {
     match level {
         Level::Fast => 1 << 19,
         Level::Better => 1 << 21,
         Level::Best => 1 << 21,
-        Level::Light => 1 << 21,
+        Level::FastDecode => 1 << 21,
     }
 }
 
@@ -962,9 +962,9 @@ fn golden() {
     assert!(got == want, "{got:#x?}");
 }
 
-/// As [`golden`], at [`Level::Light`].
+/// As [`golden`], at [`Level::FastDecode`].
 #[test]
-fn golden_light() {
+fn golden_fast_decode() {
     let mut rng = Rng(0x601D);
     let mut got = Vec::new();
     for (len, kind) in [
@@ -976,7 +976,7 @@ fn golden_light() {
     ] {
         let src = data(&mut rng, len, kind);
         for pledged in [true, false] {
-            let f = frame(&src, Level::Light, pledged);
+            let f = frame(&src, Level::FastDecode, pledged);
             got.push((f.len(), Xxh64::hash(&f)));
         }
     }

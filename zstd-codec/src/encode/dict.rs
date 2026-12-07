@@ -34,7 +34,7 @@ pub(super) struct Knobs {
 impl Level {
     pub(super) const fn knobs(self) -> Knobs {
         match self {
-            Level::Fast | Level::Light => Knobs {
+            Level::Fast | Level::FastDecode => Knobs {
                 bytes: 5,
                 short_log: 15,
                 long_log: 0,

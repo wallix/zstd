@@ -98,7 +98,7 @@ mod tests {
             zstd_codec::Level::Fast,
             zstd_codec::Level::Better,
             zstd_codec::Level::Best,
-            zstd_codec::Level::Light,
+            zstd_codec::Level::FastDecode,
         ] {
             let mut chosen = super::encoder(level);
             let mut portable = zstd_codec::Encoder::new(level);

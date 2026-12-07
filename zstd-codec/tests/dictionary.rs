@@ -8,7 +8,7 @@ use zstd_codec::{
     Decoder, Dictionary, Encoder, EncoderDictionary, Error, Level, TrainError, frame_info, train,
 };
 
-const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::Light];
+const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::FastDecode];
 
 struct Rng(u64);
 
@@ -411,7 +411,7 @@ fn golden() {
     let mut got = vec![(d.ours.len(), fnv(&d.ours))];
     let mut used = Encoder::default();
     for dict in [&d.ours, &d.raw] {
-        // Light has its own pins.
+        // FastDecode has its own pins.
         for f in &round_trip(dict, &fresh, &mut used)[..3] {
             got.push((f.len(), fnv(f)));
         }

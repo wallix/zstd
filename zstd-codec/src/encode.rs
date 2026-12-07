@@ -34,7 +34,7 @@
 //! ## Memory
 //!
 //! An [`Encoder`] grows with its frames, to about 0.8 MiB at [`Level::Fast`],
-//! 1.0 MiB at [`Level::Light`], 1.4 MiB at [`Level::Better`] and 3.3 MiB at
+//! 1.0 MiB at [`Level::FastDecode`], 1.4 MiB at [`Level::Better`] and 3.3 MiB at
 //! [`Level::Best`]. This includes the match tables, sequences, literals and
 //! output of one block. Frames with a dictionary at
 //! [`Level::Best`] use tables of their own, 1 MiB more. A `Writer` adds the input it holds:
@@ -62,6 +62,10 @@ const EMPTY: [u8; 9] = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00];
 /// Compression effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Level {
+    /// Frames that decode fast. Uses raw literals, eight-byte hashes, six-byte repeat
+    /// matches, small sequence tables and a 2 MiB window. The frames are larger than
+    /// at [`Level::Fast`] and decode in about two thirds of the time.
+    FastDecode,
     /// One hash table, greedy matching, a 512 KiB window.
     #[default]
     Fast,
@@ -70,10 +74,6 @@ pub enum Level {
     /// Searches four candidates per row in small tables and eight in the full
     /// table, with a two-byte lookahead and a 2 MiB window.
     Best,
-    /// Frames that decode fast. Uses raw literals, eight-byte hashes, six-byte repeat
-    /// matches, small sequence tables and a 2 MiB window. The frames are larger than
-    /// at [`Level::Fast`] and decode in about two thirds of the time.
-    Light,
 }
 
 struct Params {
@@ -109,7 +109,7 @@ impl Level {
                 short_log: 15,
                 long_log: 0,
             },
-            Level::Light => Params {
+            Level::FastDecode => Params {
                 window_log: 21,
                 short_log: LIGHT_TABLE_LOG,
                 long_log: 0,
@@ -1036,8 +1036,9 @@ fn raw_literals(lits: &[u8], out: &mut [u8]) -> Option<usize> {
 // ---------------------------------------------------------------- blocks
 
 /// Twelve bytes per match. Fast stores the codes and payload directly. The other
-/// parsers leave the two lengths and offset here until the histogram pass; Light, the
-/// start in the block instead of the literal length, until its matches are merged.
+/// parsers leave the two lengths and offset here until the histogram pass;
+/// FastDecode, the start in the block instead of the literal length, until its
+/// matches are merged.
 #[derive(Clone, Copy, Default)]
 struct Seq {
     extra_lo: u32,
@@ -1847,7 +1848,7 @@ const LIGHT_CAP: usize = 32;
 /// A match is folded into the next one if that one covers all but fewer than this many
 /// of its bytes when extended backwards: one sequence instead of two.
 const LIGHT_MERGE: usize = 5;
-/// Positions of the first table of [`Level::Light`], at most.
+/// Positions of the first table of [`Level::FastDecode`], at most.
 const LIGHT_TABLE_LOG: u32 = 17;
 /// A new sequence table must save this many bytes more than its description, and is
 /// small: cheap to build for the decoder.
@@ -1901,7 +1902,7 @@ fn light_record(
     p.nseqs += 1;
 }
 
-/// Parses `buf[start..end]` as [`fast`] does, for [`Level::Light`]: two positions per
+/// Parses `buf[start..end]` as [`fast`] does, for [`Level::FastDecode`]: two positions per
 /// step and a repeat at the third. Merge overlapping matches, then gather the
 /// literals and finalize the offset codes.
 #[allow(clippy::too_many_arguments)]
@@ -2748,7 +2749,7 @@ impl Core {
         };
         self.use_positions16 = self.level == Level::Fast && only.is_some_and(|n| n <= 1 << 16);
         let rows = self.level == Level::Best;
-        self.short_log = if self.level == Level::Light {
+        self.short_log = if self.level == Level::FastDecode {
             // A single block needs at most one slot per pair of input bytes.
             only.map_or(p.short_log, |n| {
                 p.short_log
@@ -2930,22 +2931,22 @@ impl Core {
             return None;
         }
         let (nlits, nseqs, reps) = self.parse(buf, start, end, base, dict);
-        let light = self.level == Level::Light;
-        // Light keeps its literals raw: without sequences, a block would not shrink.
+        let light = self.level == Level::FastDecode;
+        // FastDecode keeps its literals raw: without sequences, a block would not shrink.
         if light && dict.is_none() && nseqs == 0 {
             return None;
         }
         let out = self.blk.get_mut(OFF + 3..OFF + 3 + len + 8)?;
         let lits = &self.lits[..nlits];
         let fast = self.level == Level::Fast;
-        // Light's literals are raw: copied, not decoded.
+        // FastDecode's literals are raw: copied, not decoded.
         let (a, huf) = if light || (fast && noise(lits)) {
             (raw_literals(lits, out)?, false)
         } else {
             self.ent.literals(lits, out, fast, self.kernels.huffman)?
         };
         let (stage, policy) = match (self.level, dict.is_none()) {
-            (Level::Light, true) => (SeqStage::Counted, LIGHT_TABLES),
+            (Level::FastDecode, true) => (SeqStage::Counted, LIGHT_TABLES),
             (Level::Fast | Level::Better, true) => (SeqStage::Codes, RATIO_TABLES),
             _ => (SeqStage::Lengths, RATIO_TABLES),
         };
@@ -2975,7 +2976,7 @@ impl Core {
         dict: Option<&dict::Reach>,
     ) -> (usize, usize, [u32; 3]) {
         let len = end - start;
-        let min = if self.level == Level::Light && dict.is_none() {
+        let min = if self.level == Level::FastDecode && dict.is_none() {
             LIGHT_REPEAT
         } else {
             4
@@ -3025,7 +3026,7 @@ impl Core {
                 &mut self.positions16[..1 << self.short_log],
                 &mut p,
             )
-        } else if self.level == Level::Light {
+        } else if self.level == Level::FastDecode {
             let table = &mut self.short[..1 << self.short_log];
             (self.kernels.light)(buf, start, end, base, window, table, &mut p)
         } else if self.long_log == 0 {
@@ -3043,7 +3044,7 @@ impl Core {
             let base = base.wrapping_add(self.origin);
             find(buf, start, end, base, window, short, long, &mut p)
         };
-        if self.level != Level::Light || dict.is_some() || p.nseqs != 0 {
+        if self.level != Level::FastDecode || dict.is_some() || p.nseqs != 0 {
             p.literals(buf, anchor, end);
         }
         (p.nlits, p.nseqs, p.reps)
