@@ -67,9 +67,8 @@ CPU detection. The `zstd-codec-cpu` companion requires `std`.
 portable implementation.
 For runtime CPU selection, add `zstd-codec-cpu` and use
 `zstd_codec_cpu::encoder(level)`, `decoder()`, `state()` or `reader(source, max_window)`
-from that crate. On x86-64 CPUs with the x86-64-v3 feature level (AVX2, BMI1,
-BMI2, FMA, LZCNT and MOVBE: Intel since Haswell, AMD since Excavator), it
-selects loops compiled for those instructions. The companion checks for all of
+from that crate. On x86-64 CPUs with AVX, AVX2, BMI1, BMI2, FMA, LZCNT,
+MOVBE and POPCNT, it selects loops compiled for those instructions. The companion checks for all of
 them before its unsafe calls to the specialized constructors and falls back to the portable
 implementation elsewhere. Import codec types such as `Level` and `Writer` from
 `zstd_codec`.

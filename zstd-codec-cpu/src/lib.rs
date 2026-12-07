@@ -1,7 +1,7 @@
 //! `zstd-codec` decoders and encoders that use the fastest loops the running CPU supports.
 //!
-//! `zstd-codec` compiles its hot loops twice: for any x86-64 CPU, and for x86-64-v3 (AVX2,
-//! BMI2 and the rest of that level). Constructing the second kind is safe Rust marked
+//! `zstd-codec` compiles its hot loops twice: for any x86-64 CPU, and for CPUs with AVX,
+//! AVX2, BMI1, BMI2, FMA, LZCNT, MOVBE and POPCNT. Constructing the second kind is safe Rust marked
 //! `#[target_feature]`, which baseline code may only call inside `unsafe`, after checking
 //! the CPU. This crate makes that check and that call. Both kinds decode the same frames
 //! to the same bytes and refuse the same input, and encode the same input to the same

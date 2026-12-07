@@ -3,11 +3,52 @@
 //! `Writer` and [`Encoder::compress`] write frames at a chosen [`Level`]. The frame
 //! bytes depend only on the input, level, pledged size, checksum setting and dictionary,
 //! if one is supplied via [`Encoder::compress_with_dictionary`].
-//! The rest of this page is about decoding.
 //!
 //! [`Decoder::decode`] decodes whole frames from a slice into a slice, and
 //! [`Decoder::decode_to_vec`] into a vector bounded by the caller. `Reader` decodes from
 //! any `std::io::Read`, one block per read of its source, and suits a `std::fs::File` as is.
+//!
+//! ## AVX2
+//!
+//! [`Encoder::new`], [`Decoder::new`], [`State::new`] and `Reader::new` use portable
+//! loops. For the AVX2 loops, add the [`zstd-codec-cpu`](https://docs.rs/zstd-codec-cpu)
+//! crate and construct codecs with `zstd_codec_cpu::encoder(level)`, `decoder()`,
+//! `state()` or `reader(source, max_window)`. They select loops compiled for AVX, AVX2,
+//! BMI1, BMI2, FMA, LZCNT, MOVBE and POPCNT on CPUs that have them, and the portable
+//! loops elsewhere. Both encoders write the same frames, and both decoders
+//! return the same output.
+//!
+//! This crate forbids unsafe code with `#![forbid(unsafe_code)]`. The x86-64-v3
+//! constructors are safe functions marked `#[target_feature]`, which code built for
+//! baseline x86-64 may only call in `unsafe` after checking the CPU. `zstd-codec-cpu`
+//! makes two such calls, one per constructor it uses, each right after that check.
+//!
+//! Without that crate, on x86-64 targets with SSE2, call `Encoder::new_x86_64_v3(level)`,
+//! `Decoder::new_x86_64_v3()` or `State::new_x86_64_v3()` in an `unsafe` block after
+//! checking the CPU. With `std`, `x86_64_v3_available()` does the check. The constructors
+//! exist only on those targets: guard the call with
+//! `#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]`.
+#![cfg_attr(
+    feature = "std",
+    doc = r#"
+```
+use zstd_codec::{Encoder, Level};
+
+fn encoder(level: Level) -> Encoder {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if zstd_codec::x86_64_v3_available() {
+        // SAFETY: the CPU supports every feature the constructor enables.
+        return unsafe { Encoder::new_x86_64_v3(level) };
+    }
+    Encoder::new(level)
+}
+
+let mut frame = Vec::new();
+encoder(Level::Fast).compress(b"some input", &mut frame);
+assert!(!frame.is_empty());
+```
+"#
+)]
 //!
 //! ## Cargo features
 //!
