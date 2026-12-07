@@ -2141,8 +2141,9 @@ const ROW: usize = 16;
 /// Bytes hashed by the best level.
 const BEST_BYTES: u32 = 5;
 /// Candidates checked in a row, starting with the nearest: where no match is held, and
-/// where one is.
-const BEST_TRIES: [u32; 2] = [8, 8];
+/// where one is. A match held is seldom given up, and the positions after its start
+/// have most of their candidates in common with it.
+const BEST_TRIES: [u32; 2] = [16, 8];
 /// Likewise in a frame of one block.
 const BEST_BLOCK_TRIES: [u32; 2] = [8, 8];
 /// The largest frame whose rows are searched whole, and hold 8 bytes of input each
@@ -2150,9 +2151,9 @@ const BEST_BLOCK_TRIES: [u32; 2] = [8, 8];
 /// to find, and each is a larger part of it.
 const BEST_SHORT_FRAME: usize = 16 << 10;
 /// A match this long is taken without looking for a better one after it.
-const BEST_ENOUGH: usize = 48;
+const BEST_ENOUGH: usize = 96;
 /// What a match must be worth more than the one held, for each byte it starts later.
-const BEST_LATE: i64 = 4;
+const BEST_LATE: i64 = 3;
 /// Positions before a match's end that are entered in the table.
 const BEST_INSERT: usize = 384;
 
