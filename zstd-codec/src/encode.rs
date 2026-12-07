@@ -358,15 +358,36 @@ impl FseEnc {
             }
         }
         let step = (size >> 1) + (size >> 3) + 3;
-        let mut pos = 0usize;
-        for (s, &c) in counts.iter().enumerate() {
-            for _ in 0..c.max(0) {
-                cells[pos] = s as u8;
-                // Counts that sum to the size end every walk below `high`.
-                for _ in 0..size {
-                    pos = (pos + step) & (size - 1);
-                    if pos < high {
-                        break;
+        if high == size {
+            // No cell is skipped: the symbols are laid out in order, eight cells at a
+            // time, then moved to where the walk takes each.
+            let mut run = [0u8; 512 + 8];
+            let mut at = 0usize;
+            for (s, &c) in counts.iter().enumerate() {
+                let c = usize::from(c.unsigned_abs());
+                for i in (0..c).step_by(8) {
+                    if let Some(to) = run.get_mut(at + i..at + i + 8) {
+                        to.copy_from_slice(&[s as u8; 8]);
+                    }
+                }
+                at += c;
+            }
+            let mut pos = 0usize;
+            for &s in &run[..size] {
+                cells[pos & 511] = s;
+                pos = (pos + step) & (size - 1);
+            }
+        } else {
+            let mut pos = 0usize;
+            for (s, &c) in counts.iter().enumerate() {
+                for _ in 0..c.max(0) {
+                    cells[pos] = s as u8;
+                    // Counts that sum to the size end every walk below `high`.
+                    for _ in 0..size {
+                        pos = (pos + step) & (size - 1);
+                        if pos < high {
+                            break;
+                        }
                     }
                 }
             }
@@ -470,14 +491,39 @@ impl FseEnc {
 fn normalize(hist: &[u32], total: u32, log: u32, out: &mut [i16]) {
     let size = 1i64 << log;
     let mut sum = 0i64;
-    for (o, &h) in out.iter_mut().zip(hist) {
-        let p = if h == 0 {
-            0
-        } else {
-            (((u64::from(h) << log) + u64::from(total / 2)) / u64::from(total)).max(1) as i64
-        };
-        *o = p as i16;
-        sum += p;
+    // The largest count, and the first of those.
+    let (mut top, mut first) = (0i64, 0usize);
+    if total >> (31 - log) == 0 && total != 0 {
+        // One division for all: the product by the inverse rounded down is the
+        // quotient or one less.
+        let inverse = u64::MAX / u64::from(total);
+        for (i, (o, &h)) in out.iter_mut().zip(hist).enumerate() {
+            let x = (h << log) + total / 2;
+            let q = ((u128::from(x) * u128::from(inverse)) >> 64) as u32;
+            let q = q + u32::from(x - q * total >= total);
+            let p = i64::from(q.max(u32::from(h != 0)));
+            *o = p as i16;
+            sum += p;
+            first = if p > top { i } else { first };
+            top = top.max(p);
+        }
+        // The rounding error goes to the largest count, where it costs least: all of
+        // it, unless that takes more than half of the count.
+        let d = size - sum;
+        if d > 0 || (d < 0 && -d <= (top / 2).max(1)) {
+            out[first] = (top + d) as i16;
+            return;
+        }
+    } else {
+        for (o, &h) in out.iter_mut().zip(hist) {
+            let p = if h == 0 {
+                0
+            } else {
+                (((u64::from(h) << log) + u64::from(total / 2)) / u64::from(total)).max(1) as i64
+            };
+            *o = p as i16;
+            sum += p;
+        }
     }
     // The rounding error goes to the largest counts, where it costs least.
     let mut guard = 0;
@@ -579,46 +625,61 @@ impl HufEnc {
         Some(sum)
     }
 
-    /// Builds codes of at most [`HUF_MAX`] bits for `hist`, which holds at least two
-    /// symbols, and their description. `None` if the description cannot be written.
+    /// Builds codes of at most [`HUF_MAX`] bits for `hist`, of a block, which holds at
+    /// least two symbols, and their description. `None` if the description cannot be
+    /// written.
     fn build(&mut self, hist: &[u32; 256]) -> Option<()> {
-        let mut leaves = [(0u32, 0u8); 256];
-        let mut m = 0usize;
+        // Leaves rarest first, then by symbol: a count, below 2^24, above its symbol.
+        let mut leaves = [0u32; 256];
+        let (mut m, mut all) = (0usize, 0u32);
         for (s, &n) in hist.iter().enumerate() {
-            if n != 0 {
-                leaves[m] = (n, s as u8);
-                m += 1;
-            }
+            leaves[m] = n << 8 | s as u32;
+            m += usize::from(n != 0);
+            all |= n;
         }
-        if m < 2 {
+        if m < 2 || all >> 24 != 0 {
             return None;
         }
-        let leaves = &mut leaves[..m];
-        leaves.sort_unstable();
-        // Leaves rarest first, then nodes in the order they are made: both ascend, so
-        // the two lightest are at the heads of the two runs.
-        let mut weight = [0u64; 512];
-        let mut parent = [0u16; 512];
-        for (w, l) in weight.iter_mut().zip(leaves.iter()) {
-            *w = u64::from(l.0);
+        if m > RADIX_MIN && all >> 16 == 0 {
+            // Two passes over the bytes of the counts keep the order of the symbols.
+            let mut half = [0u32; 256];
+            radix_pass(&leaves[..m], &mut half, 8, 256);
+            radix_pass(&half[..m], &mut leaves, 16, (all >> 8) as usize + 1);
+        } else {
+            leaves[..m].sort_unstable();
         }
-        let (mut leaf, mut node) = (0usize, m);
-        for made in m..2 * m - 1 {
+        let leaves = &leaves[..m];
+        // Nodes are made in ascending order of weight, as the leaves are: the two
+        // lightest are at the heads of the two runs. A run that is over, or a node not
+        // yet made, weighs more than any.
+        let mut light = [u32::MAX; 257];
+        let mut heavy = [u32::MAX; 256];
+        // The node above each leaf, then above each node: the last made is the root.
+        let mut above = [0u8; 512];
+        for (w, l) in light.iter_mut().zip(leaves.iter()) {
+            *w = l >> 8;
+        }
+        let (mut leaf, mut node) = (0usize, 0usize);
+        for made in 0..m - 1 {
+            let mut sum = 0;
             for _ in 0..2 {
-                let pick = if leaf < m && (node >= made || weight[leaf] <= weight[node]) {
-                    leaf += 1;
-                    leaf - 1
-                } else {
-                    node += 1;
-                    node - 1
-                };
-                weight[made] += weight[pick];
-                parent[pick] = made as u16;
+                let (l, n) = (light[leaf & 255 | leaf & 256], heavy[node & 255]);
+                let first = l <= n;
+                let pick = if first { leaf } else { 256 + node };
+                sum += if first { l } else { n };
+                above[pick & 511] = made as u8;
+                leaf += usize::from(first);
+                node += usize::from(!first);
             }
+            heavy[made] = sum;
         }
-        let mut depth = [0u8; 512];
-        for i in (0..2 * m - 2).rev() {
-            depth[i] = depth[parent[i] as usize] + 1;
+        let mut deep = [0u8; 256];
+        for i in (0..m - 2).rev() {
+            deep[i] = deep[usize::from(above[256 + i])] + 1;
+        }
+        let mut depth = [0u8; 256];
+        for (d, &up) in depth[..m].iter_mut().zip(&above) {
+            *d = deep[usize::from(up)] + 1;
         }
         // Too long codes are cut, then others lengthened until the code is a prefix
         // code again, then shortened while room is left.
@@ -654,8 +715,8 @@ impl HufEnc {
             }
         }
         let mut len = [0u8; 256];
-        for (l, &(_, s)) in lens.iter().zip(leaves.iter()) {
-            len[s as usize] = *l;
+        for (l, &leaf) in lens.iter().zip(leaves.iter()) {
+            len[leaf as usize & 255] = *l;
         }
         self.canonical(&len)
     }
@@ -769,34 +830,61 @@ impl HufEnc {
     }
 }
 
+/// The fewest leaves that are sorted by their bytes rather than by comparisons.
+const RADIX_MIN: usize = 24;
+
+/// Moves `from` to `to` in the order of the byte at `shift`, which is below `buckets`,
+/// keeping the order of those that have it equal.
+fn radix_pass(from: &[u32], to: &mut [u32; 256], shift: u32, buckets: usize) {
+    // Two counts by turns: an increment does not wait for the one before it.
+    let mut count = [[0u16; 256]; 2];
+    let (pairs, last) = from.as_chunks::<2>();
+    for &[a, b] in pairs {
+        count[0][(a >> shift) as usize & 255] += 1;
+        count[1][(b >> shift) as usize & 255] += 1;
+    }
+    for &a in last {
+        count[0][(a >> shift) as usize & 255] += 1;
+    }
+    let mut at = [0u16; 256];
+    let mut sum = 0u16;
+    for ((a, c0), c1) in at.iter_mut().zip(&count[0]).zip(&count[1]).take(buckets) {
+        *a = sum;
+        sum += c0 + c1;
+    }
+    for &x in from {
+        let b = (x >> shift) as usize & 255;
+        to[usize::from(at[b]) & 255] = x;
+        at[b] += 1;
+    }
+}
+
 /// Sets in `tab` the codes of the lengths `len`, of [`HUF_MAX`] bits at most, which make
 /// a prefix code. Returns the weights and the last symbol that has a code.
 fn huf_codes(len: &[u8; 256], tab: &mut [u32; 256]) -> ([u8; 256], usize) {
     let longest = len.iter().copied().max().unwrap_or(0).min(HUF_MAX as u8);
     // Codes ascend from the longest, and by symbol within a length.
     let mut weights = [0u8; 256];
-    let mut count = [0u32; 13];
+    let mut count = [[0u32; 16]; 4];
     let mut last = 0usize;
-    for (s, &l) in len.iter().enumerate() {
-        if l != 0 && l <= longest {
-            weights[s] = longest + 1 - l;
-            count[weights[s] as usize] += 1;
-            last = s;
-        }
+    // A symbol without a code counts as of weight zero: no test on what it is.
+    for (s, (&l, w)) in len.iter().zip(&mut weights).enumerate() {
+        let coded = l != 0 && l <= longest;
+        *w = if coded { longest + 1 - l } else { 0 };
+        count[s & 3][usize::from(*w) & 15] += 1;
+        last = if coded { s } else { last };
     }
-    let mut at = [0u32; 13];
+    let mut at = [0u32; 16];
     let mut total = 0u32;
     for w in 1..=longest as usize {
         at[w] = total;
-        total += count[w] << (w - 1);
+        total += (count[0][w] + count[1][w] + count[2][w] + count[3][w]) << (w - 1);
     }
-    *tab = [0; 256];
-    for (s, &w) in weights.iter().enumerate() {
-        if w != 0 {
-            let w = w as usize;
-            tab[s] = (at[w] >> (w - 1)) | u32::from(len[s]) << 16;
-            at[w] += 1 << (w - 1);
-        }
+    for ((e, &w), &l) in tab.iter_mut().zip(&weights).zip(len) {
+        let w = usize::from(w) & 15;
+        let code = (at[w] << 1) >> w;
+        *e = (code | u32::from(l) << 16) & 0u32.wrapping_sub(u32::from(w != 0));
+        at[w] += (1 << w) >> 1;
     }
     (weights, last)
 }
