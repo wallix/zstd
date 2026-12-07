@@ -6,6 +6,22 @@ share one version.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
+### Changed
+
+- **Breaking (API):** `Level::Light` is renamed `Level::FastDecode`. `Level` declares its
+  variants by compression ratio: `FastDecode`, `Fast` (the default), `Better`, `Best`.
+- **Breaking (byte stability):** `Best` writes different frames for every input, and `Better`
+  writes different frames for inputs of more than 32 KiB that fit in one block (128 KiB).
+  `FastDecode` and `Fast` frames and trained dictionaries are unchanged. Frames from 0.9.x
+  still decode.
+- `Best` compresses more in fewer cycles: on Silesia whole files the ratio rises from 3.496
+  to 3.533, and on 1 MiB and 64 KiB frames it now exceeds libzstd level 9, which it still
+  encodes faster than.
+- `Better` encodes frames of 64 KiB and less 2–10% faster.
+- The encoder builds Huffman and FSE tables faster, which shows mostly on small frames.
+
 ## [0.9.0] - 2026-12-06
 
 ### Added
@@ -18,5 +34,6 @@ share one version.
 - Encoded frames and trained dictionaries are byte-stable throughout 0.9.x.
 - `zstd-codec-cpu`: runtime selection of portable or x86-64-v3 encoders and decoders.
 
-[Unreleased]: https://github.com/wallix/zstd/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/wallix/zstd/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/wallix/zstd/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wallix/zstd/releases/tag/v0.9.0

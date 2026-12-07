@@ -6,7 +6,7 @@ It needs no C toolchain or dependencies and produces byte-stable output for the 
 On the Silesia corpus with AVX2, `zstd-codec` performs on par overall with libzstd 1.6.0 (the C implementation).
 It decodes its `FastDecode` and `Fast` frames faster than libzstd decodes the same frames at every tested frame size.
 On whole files, `Fast` and `Better` encode faster with slightly higher compression ratios than libzstd levels 1 and 3, respectively.
-`Best` encodes faster than level 9, with a 2.5% lower compression ratio (3.496 vs 3.587).
+`Best` encodes faster than level 9, with a 1.5% lower compression ratio (3.533 vs 3.587); on 1 MiB and 64 KiB frames it also compresses better.
 
 | | `zstd-codec` | libzstd (the C library behind the `zstd` crate) |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ On whole files, `Fast` and `Better` encode faster with slightly higher compressi
 | Retained decoder state (whole files) | 17.5 KiB (`FastDecode`), 29.5–145.6 KiB (`Fast`) | 93.75 KiB (both) |
 | Decode speed (AVX2, MB/s, whole files) | 3563 (`FastDecode`), 2072 (`Fast`) | 3231 (`FastDecode`), 1929 (`Fast`) |
 | Encode speed (AVX2, MB/s, 1 MiB frames) | 607 (`Fast`, ratio 2.891) | 604 (level 1, ratio 2.881) |
-| Output stability | Byte-identical across CPUs and 0.9.x releases | No byte-stability guarantee across releases |
+| Output stability | Byte-identical across CPUs and 0.10.x releases | No byte-stability guarantee across releases |
 
 See [Performance](#performance) for benchmark details. Results depend on the data and host.
 
@@ -56,7 +56,7 @@ write the last block and recover the destination and encoder.
 
 ## `no_std`
 
-Use `zstd-codec = { version = "0.9", default-features = false }` for slice encoding
+Use `zstd-codec = { version = "0.10", default-features = false }` for slice encoding
 and decoding, frame inspection, dictionaries and training with `alloc`. The default
 `std` feature enables `Reader`, `Writer`, conversions to `std::io::Error` and runtime
 CPU detection. The `zstd-codec-cpu` companion requires `std`.
@@ -89,7 +89,7 @@ The frame guarantee includes inputs with no pledged size. Reusing an encoder
 or changing pointer width or byte order preserves the frame bytes.
 Training with the same samples in the same order and the same size limit also
 produces identical dictionary bytes. Changes to either byte sequence are
-breaking and require a bump to 0.10 during the 0.9 series, or a new major
+breaking and require a bump to 0.11 during the 0.10 series, or a new major
 version after 1.0.
 
 ## Decoding and memory
@@ -136,8 +136,8 @@ Encoding, each row against the libzstd level closest in speed:
 | 1 MiB | `Fast` | 1 | 2.891 | 2.881 | 607 | 604 |
 | 64 KiB | `FastDecode` | 1 | 2.096 | 2.764 | 611 | 582 |
 | 64 KiB | `Fast` | 1 | 2.774 | 2.764 | 604 | 582 |
-| whole files | `Better` | 3 | 3.223 | 3.205 | 375 | 344 |
-| whole files | `Best` | 9 | 3.496 | 3.587 | 86 | 71 |
+| whole files | `Better` | 3 | 3.223 | 3.205 | 352 | 333 |
+| whole files | `Best` | 9 | 3.533 | 3.587 | 91 | 76 |
 
 Decoding, each row decoding the same `zstd-codec` frames with both libraries:
 
