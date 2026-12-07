@@ -71,8 +71,9 @@ pub enum Level {
     Fast,
     /// Two hash tables with a one-byte lookahead, a 2 MiB window.
     Better,
-    /// Searches four candidates per row in small tables and eight in the full
-    /// table, with a two-byte lookahead and a 2 MiB window.
+    /// Rows of the last 16 positions per hash, a two-byte lookahead and a 2 MiB
+    /// window. Each position checks the repeat offsets and up to 16 row entries, 8 once
+    /// a match is held. A frame of one block searches whole rows.
     Best,
 }
 
