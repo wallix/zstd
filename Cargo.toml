@@ -3,7 +3,7 @@ resolver = "3"
 members = ["zstd-codec", "zstd-codec-cpu"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ repository = "https://github.com/wallix/zstd"
 authors = ["Vincent Vanackere <vvanackere@wallix.com>"]
 
 [workspace.dependencies]
-zstd-codec = { path = "zstd-codec", version = "0.10.0" }
+zstd-codec = { path = "zstd-codec", version = "0.10.1" }
 zstd = "0.14"
 
 # Tests run the codec over megabytes; unoptimized they take minutes.
