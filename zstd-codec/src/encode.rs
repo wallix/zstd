@@ -2144,11 +2144,11 @@ const BEST_BYTES: u32 = 5;
 /// where one is. A match held is seldom given up, and the positions after its start
 /// have most of their candidates in common with it.
 const BEST_TRIES: [u32; 2] = [16, 8];
-/// Likewise in a frame of one block.
-const BEST_BLOCK_TRIES: [u32; 2] = [8, 8];
-/// The largest frame whose rows are searched whole, and hold 8 bytes of input each
-/// where those of a larger frame of one block hold 16: a short frame has few matches
-/// to find, and each is a larger part of it.
+/// Likewise in a frame of one block, whose rows are searched whole.
+const BEST_BLOCK_TRIES: [u32; 2] = [ROW as u32; 2];
+/// The largest frame whose rows hold 8 bytes of input each, where those of a larger
+/// frame of one block hold 16: a short frame has few matches to find, and each is a
+/// larger part of it.
 const BEST_SHORT_FRAME: usize = 16 << 10;
 /// A match this long is taken without looking for a better one after it.
 const BEST_ENOUGH: usize = 96;
@@ -2236,16 +2236,22 @@ struct Rows<'a> {
     rows: &'a mut [Row],
     /// Candidates checked in a row that is not of the full table: [`BEST_TRIES`].
     tries: [u32; 2],
+    /// The bits of a hash below its row and tag in such a table.
+    shift: u32,
 }
 
-/// The hash of the best level: the full table takes its high bits for the row and tag.
+/// Bytes hashed where a frame is one block: its matches are nearer, and the shortest
+/// pay for their offsets.
+const BEST_BLOCK_BYTES: u32 = 4;
+
+/// The hash of the best level, a row above a tag: the high bits of the product, down to
+/// `shift` in a table that is not the full one.
 #[inline(always)]
-fn best_hash<const FULL: bool>(word: u64) -> u32 {
-    let h = hash(word, BEST_BYTES);
+fn best_hash<const FULL: bool>(word: u64, shift: u32) -> u32 {
     if FULL {
-        h >> (SLOT_LOG - Level::Best.params().short_log)
+        hash(word, BEST_BYTES) >> (SLOT_LOG - Level::Best.params().short_log)
     } else {
-        h
+        (word.wrapping_mul(HASH_MUL << (64 - 8 * BEST_BLOCK_BYTES)) >> (shift & 63)) as u32
     }
 }
 
@@ -2261,10 +2267,17 @@ fn best_touch(rows: &[Row], h: u32) {
 /// Enters the positions `from..to`, which have eight bytes, but the last
 /// [`BEST_INSERT`] at most.
 #[inline(always)]
-fn best_enter<const FULL: bool>(rows: &mut [Row], data: &[u8], base: u32, from: usize, to: usize) {
+fn best_enter<const FULL: bool>(
+    rows: &mut [Row],
+    shift: u32,
+    data: &[u8],
+    base: u32,
+    from: usize,
+    to: usize,
+) {
     let mask = rows.len().wrapping_sub(1);
     for q in from.max(to.saturating_sub(BEST_INSERT))..to {
-        let h = best_hash::<FULL>(word(data, q));
+        let h = best_hash::<FULL>(word(data, q), shift);
         rows[slot(h) & mask].push(base.wrapping_add(q as u32), h as u8);
     }
 }
@@ -2356,6 +2369,7 @@ fn best<const FULL: bool>(
         return low + anchor;
     };
     let max_tries = if FULL { BEST_TRIES } else { rows.tries };
+    let shift = rows.shift;
     let rows = &mut *rows.rows;
     let mask = rows.len().wrapping_sub(1);
     // Positions below this are entered: all but the last bytes of the block before,
@@ -2393,16 +2407,16 @@ fn best<const FULL: bool>(
                     }
                 }
             }
-            let h = best_hash::<FULL>(v);
+            let h = best_hash::<FULL>(v, shift);
             let pos = base.wrapping_add(q as u32);
             // The row is fetched while the positions before it are entered, and that of
             // the next position, the likeliest to be searched after this one, during
             // this search.
             if next < q {
                 best_touch(rows, h);
-                best_enter::<FULL>(rows, data, base, next, q);
+                best_enter::<FULL>(rows, shift, data, base, next, q);
             }
-            best_touch(rows, best_hash::<FULL>(word(data, q + 1)));
+            best_touch(rows, best_hash::<FULL>(word(data, q + 1), shift));
             let row = &mut rows[slot(h) & mask];
             let head = usize::from(row.head);
             // Nothing shorter than a repeat is worth more, nor than what the match held
@@ -2485,7 +2499,7 @@ fn best<const FULL: bool>(
         }
     }
     let to = limit + 1;
-    best_enter::<FULL>(rows, data, base, next.min(to), to);
+    best_enter::<FULL>(rows, shift, data, base, next.min(to), to);
     low + anchor
 }
 
@@ -2840,11 +2854,8 @@ impl Core {
         } else if self.level == Level::Best {
             let mut rows = Rows {
                 rows: &mut self.rows[..1 << self.short_log],
-                tries: if len <= BEST_SHORT_FRAME {
-                    [ROW as u32; 2]
-                } else {
-                    BEST_BLOCK_TRIES
-                },
+                tries: BEST_BLOCK_TRIES,
+                shift: 64 - TAG_LOG - self.short_log,
             };
             let search = if self.short_log == Level::Best.params().short_log {
                 self.kernels.best_full
