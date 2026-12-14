@@ -3068,7 +3068,7 @@ fn block_len(level: Level, ahead: &[u8]) -> usize {
     let count = |chunk: &[u8]| {
         // Four tables: equal bytes in a row would wait on each other in one.
         let mut hist = [[0u32; 256]; 4];
-        for group in chunk.chunks_exact(4 * SPLIT_STEP) {
+        for group in chunk.as_chunks::<{ 4 * SPLIT_STEP }>().0 {
             for (h, &b) in hist.iter_mut().zip(group.iter().step_by(SPLIT_STEP)) {
                 h[usize::from(b)] += 1;
             }
@@ -3080,7 +3080,7 @@ fn block_len(level: Level, ahead: &[u8]) -> usize {
         sum
     };
     let each = (SPLIT_CHUNK / SPLIT_STEP) as u64;
-    let mut chunks = ahead.chunks_exact(SPLIT_CHUNK);
+    let mut chunks = ahead.as_chunks::<SPLIT_CHUNK>().0.iter();
     let Some(first) = chunks.next() else {
         return ahead.len();
     };
