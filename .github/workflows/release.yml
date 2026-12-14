@@ -1,0 +1,261 @@
+name: Release
+
+# Bump the workspace version and the zstd-codec dependency, update
+# Cargo.lock and date the CHANGELOG section. Push to `release` with
+# `release X.Y.Z` as the final commit.
+#
+# prepare checks the version, the changelog and ancestry. After quality.yml
+# passes, promote fast-forwards main and pushes vX.Y.Z. publish attaches
+# both SBOMs to the GitHub release, then publishes zstd-codec and
+# zstd-codec-cpu to crates.io.
+#
+# Fix a rejected candidate and push again. After tagging, retry only
+# the failed or cancelled job. A full rerun rejects the existing tag.
+# Never move a tag.
+#
+# Requires a scoped CARGO_REGISTRY_TOKEN secret.
+
+on:
+  push:
+    branches: [release]
+
+# A newer candidate cancels the active run. Pushes and releases persist, so
+# the GitHub release may be public before both crates reach crates.io.
+# Retry only if the candidate should still ship and no newer run is active.
+# Deleting `release` runs in its own group and cancels nothing.
+concurrency:
+  group: ${{ github.event.deleted && 'release-deleted' || 'release' }}
+  cancel-in-progress: true
+
+# Only promote and publish need write access.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are SHA-pinned. checkout 3d3c42e5 = v7.0.1 ·
+# upload-artifact cf430e03 = v7.0.2 · attest-build-provenance 4d101475 = v4.2.2.
+jobs:
+  prepare:
+    # Branch deletion reports the default branch's SHA.
+    if: github.event.deleted == false
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      tag: ${{ steps.candidate.outputs.tag }}
+      main-sha: ${{ steps.candidate.outputs.main-sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the candidate
+        id: candidate
+        run: |
+          set -euo pipefail
+          version=$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "(.*)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "no [workspace.package] version in Cargo.toml" >&2; exit 1; }
+          # Reject embedded newlines before writing to $GITHUB_OUTPUT.
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "not a release version: $version" >&2; exit 1; }
+          tag="v$version"
+          echo "candidate: $tag at $GITHUB_SHA"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "$tag is already released; bump the version in Cargo.toml for a new release" >&2
+            exit 1
+          fi
+          # zstd-codec-cpu is published against this requirement.
+          grep -Fxq "zstd-codec = { path = \"zstd-codec\", version = \"$version\" }" Cargo.toml ||
+            { echo "the zstd-codec workspace dependency is not at version $version" >&2; exit 1; }
+          grep -qE "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md ||
+            { echo "CHANGELOG.md has no dated '## [$version] - YYYY-MM-DD' section" >&2; exit 1; }
+          notes=$(awk -v v="$version" -f .github/release-notes.awk CHANGELOG.md)
+          [ -n "${notes//[[:space:]]/}" ] ||
+            { echo "CHANGELOG.md's '## [$version]' section is empty" >&2; exit 1; }
+          main_sha=$(git rev-parse --verify refs/remotes/origin/main)
+          git merge-base --is-ancestor "$main_sha" HEAD || {
+            echo "the candidate does not contain main ($main_sha); rebase it onto main" >&2
+            exit 1
+          }
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "main-sha=$main_sha"
+          } >> "$GITHUB_OUTPUT"
+
+  # The same build, test, lint, no_std and MSRV checks as CI.
+  quality:
+    needs: [prepare]
+    uses: ./.github/workflows/quality.yml
+
+  # Advance main before tagging, so a retry can finish an interrupted promotion.
+  promote:
+    needs: [prepare, quality]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # push main and the tag
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      MAIN_SHA: ${{ needs.prepare.outputs.main-sha }}
+    steps:
+      # Keep checkout's credentials for the pushes. This job builds nothing.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Accept the SHA recorded by prepare or an already promoted candidate.
+      - name: Fast-forward main to the candidate
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
+          now=$(git rev-parse origin/main)
+          if [ "$now" != "$MAIN_SHA" ] && [ "$now" != "$GITHUB_SHA" ]; then
+            echo "main moved from $MAIN_SHA to $now since the pipeline started; rebase and push release again" >&2
+            exit 1
+          fi
+          [ "$now" = "$GITHUB_SHA" ] && exit 0
+          git merge-base --is-ancestor "$MAIN_SHA" "$GITHUB_SHA"
+          git push --force-with-lease="refs/heads/main:$MAIN_SHA" \
+            origin "$GITHUB_SHA:refs/heads/main"
+
+      # For a lightweight tag, ls-remote returns the commit SHA, so a retry
+      # compares it directly against the candidate.
+      - name: Push the tag
+        run: |
+          set -euo pipefail
+          rc=0
+          existing=$(git ls-remote --exit-code --tags origin "refs/tags/$TAG" | cut -f1) || rc=$?
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] ||
+            { echo "cannot reach origin to check $TAG (git ls-remote exit $rc)" >&2; exit 1; }
+          if [ -n "$existing" ]; then
+            [ "$existing" = "$GITHUB_SHA" ] || { echo "$TAG already exists at $existing" >&2; exit 1; }
+            echo "$TAG already at $GITHUB_SHA"
+            exit 0
+          fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
+  publish:
+    needs: [prepare, promote]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: write # create the release and upload its assets
+      # Provenance signing needs an OIDC token and attestation write access.
+      # Without `id-token: write`, signing fails after the asset upload with
+      # "Unable to get ACTIONS_ID_TOKEN_REQUEST_URL".
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_CYCLONEDX_VERSION: 0.5.10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep checkout's credentials away from the build.
+          persist-credentials: false
+
+      # Retrying publish skips promote, so verify the tag again. Once the
+      # release is public, only the crates.io publication remains.
+      - name: Verify the release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          [ "$sha" = "$GITHUB_SHA" ] ||
+            { echo "$TAG does not point to $GITHUB_SHA" >&2; exit 1; }
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft) && [ "$draft" = false ]; then
+            echo "$TAG is already public"
+            echo "public=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install cargo-cyclonedx
+        if: steps.release.outputs.public != 'true'
+        run: cargo +stable install --locked cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION"
+
+      # One SBOM per crate, from the committed Cargo.lock, records the
+      # dependencies the release was built against. One workspace run writes
+      # both beside the manifests; move them out so `cargo publish` sees a
+      # clean tree.
+      - name: Generate the SBOMs
+        if: steps.release.outputs.public != 'true'
+        run: |
+          set -euo pipefail
+          cargo +stable cyclonedx --format json --all-features --spec-version 1.5
+          mkdir -p sbom
+          mv zstd-codec/zstd-codec.cdx.json zstd-codec-cpu/zstd-codec-cpu.cdx.json sbom/
+          cd sbom && sha256sum *.cdx.json > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      # The CHANGELOG section is the release body.
+      - name: Write the release notes
+        if: steps.release.outputs.public != 'true'
+        run: |
+          awk -v v="$VERSION" -f .github/release-notes.awk CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create the release
+        if: steps.release.outputs.public != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # A draft until its assets and attestation are in.
+        run: |
+          set -euo pipefail
+          assets=(sbom/*.cdx.json sbom/SHA256SUMS.txt)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            [ "$draft" = true ] ||
+              { echo "$TAG became public since the tag check; retry publish" >&2; exit 1; }
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --draft --verify-tag \
+              --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      # Attest both SBOMs against the candidate commit and workflow.
+      - name: Attest build provenance
+        if: steps.release.outputs.public != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sbom/*.cdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.release.outputs.public != 'true'
+        with:
+          name: sbom
+          path: sbom/
+
+      - name: Publish the GitHub release
+        if: steps.release.outputs.public != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$TAG" --draft=false
+
+      # zstd-codec first: zstd-codec-cpu requires that version in the index.
+      # A version already on crates.io is skipped, so a retry resumes a
+      # half-done publication. Any answer but 200 or 404 stops the job.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          for crate in zstd-codec zstd-codec-cpu; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' -A "$crate release (cargo publish)" \
+              "https://crates.io/api/v1/crates/$crate/$VERSION")
+            case $status in
+              200) echo "$crate $VERSION is already on crates.io" ;;
+              404) cargo +stable publish --locked -p "$crate" ;;
+              *) echo "crates.io answered $status for $crate $VERSION" >&2; exit 1 ;;
+            esac
+          done

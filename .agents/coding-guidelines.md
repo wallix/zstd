@@ -21,7 +21,7 @@
 
 ## Formatting Requirements
 
-Generated code **must** pass the checks in `.github/workflows/ci.yml`:
+Generated code **must** pass the checks in `.github/workflows/quality.yml`:
 
 | Check | Command |
 |-------|---------|
