@@ -6,6 +6,13 @@ share one version.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-14
+
+### Added
+
+- Each GitHub release carries a CycloneDX SBOM per crate, with checksums and a build
+  provenance attestation.
+
 ## [0.10.1] - 2026-12-07
 
 ### Added
@@ -41,7 +48,8 @@ share one version.
 - Encoded frames and trained dictionaries are byte-stable throughout 0.9.x.
 - `zstd-codec-cpu`: runtime selection of portable or x86-64-v3 encoders and decoders.
 
-[Unreleased]: https://github.com/wallix/zstd/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/wallix/zstd/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/wallix/zstd/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/wallix/zstd/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/wallix/zstd/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wallix/zstd/releases/tag/v0.9.0

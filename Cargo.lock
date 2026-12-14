@@ -82,14 +82,14 @@ dependencies = [
 
 [[package]]
 name = "zstd-codec"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "zstd",
 ]
 
 [[package]]
 name = "zstd-codec-cpu"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "zstd",
  "zstd-codec",
