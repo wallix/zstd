@@ -19,7 +19,13 @@ const BLOCK: usize = 128 << 10;
 /// What the reference decoder accepts by default, and the readers of the callers.
 #[cfg(feature = "std")]
 const MAX_WINDOW: u64 = 1 << 27;
-const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::FastDecode];
+const LEVELS: [Level; 5] = [
+    Level::Fast,
+    Level::Better,
+    Level::Best,
+    Level::FastDecode,
+    Level::Max,
+];
 
 fn window(level: Level) -> usize {
     match level {
@@ -27,6 +33,7 @@ fn window(level: Level) -> usize {
         Level::Better => 1 << 21,
         Level::Best => 1 << 21,
         Level::FastDecode => 1 << 21,
+        Level::Max => 1 << 27,
         level => panic!("no window for {level:?}"),
     }
 }
@@ -251,8 +258,12 @@ fn check_reader(src: &[u8], frame: &[u8]) {
 
 /// Encodes `src` every way and checks the frames: the same bytes for any cut, for a
 /// reused state, and from [`Encoder::compress`] or [`Encoder::compress_unsized`].
-fn all_ways(src: &[u8], _cuts: &[usize], state: &mut [Encoder; 4]) {
+fn all_ways(src: &[u8], _cuts: &[usize], state: &mut [Encoder; LEVELS.len()]) {
     for (i, level) in LEVELS.into_iter().enumerate() {
+        // Max takes seconds per MiB. `golden_max` covers a 5 MiB input.
+        if level == Level::Max && src.len() > MAX_ALL_WAYS {
+            continue;
+        }
         for pledged in [false, true] {
             let f = frame(src, level, pledged);
             check(src, &f, level, pledged);
@@ -311,7 +322,10 @@ fn all_ways(src: &[u8], _cuts: &[usize], state: &mut [Encoder; 4]) {
     }
 }
 
-fn states() -> [Encoder; 4] {
+/// The longest input [`all_ways`] encodes at [`Level::Max`].
+const MAX_ALL_WAYS: usize = 2 << 20;
+
+fn states() -> [Encoder; LEVELS.len()] {
     LEVELS.map(Encoder::new)
 }
 
@@ -816,7 +830,13 @@ fn reuse_and_errors() {
             assert!(f == want[1]);
             state = s;
             assert_eq!(state.level(), level);
-            assert!(state.size() < 8 << 20);
+            // A frame of unknown length at Max takes its whole binary tree.
+            let most = if level == Level::Max {
+                300 << 20
+            } else {
+                8 << 20
+            };
+            assert!(state.size() < most, "{level:?}: {}", state.size());
         }
     }
     // A failed flush abandons the frame too.
@@ -992,6 +1012,56 @@ fn golden_fast_decode() {
         (0x7b4a9, 0xf07f5afe9cbe0f7),
         (0x1d194, 0x47781c994f6b189e),
         (0x1d190, 0x4c772d043d3bcd7a),
+    ];
+    assert!(got == want, "{got:#x?}");
+}
+
+/// Pins [`Level::Max`] frames as in [`golden`], including copies from up to
+/// 4 MiB back. With `std`, the writer and slice must produce identical bytes.
+#[test]
+fn golden_max() {
+    let mut rng = Rng(0x601D);
+    let mut got = Vec::new();
+    for (len, kind) in [
+        (1000, 4),
+        (70_000, 5),
+        (300_000, 11),
+        (1_500_000, 11),
+        (5 << 20, 6),
+    ] {
+        let src = data(&mut rng, len, kind);
+        for pledged in [true, false] {
+            let f = frame(&src, Level::Max, pledged);
+            check(&src, &f, Level::Max, pledged);
+            let mut g = Vec::new();
+            match pledged {
+                true => Encoder::new(Level::Max).compress(&src, &mut g),
+                false => Encoder::new(Level::Max).compress_unsized(&src, &mut g),
+            }
+            assert!(f == g, "{len} bytes, pledged {pledged}");
+            got.push((f.len(), Xxh64::hash(&f)));
+        }
+        if len == 70_000 {
+            let mut f = Vec::new();
+            Encoder::new(Level::Max)
+                .with_checksum(true)
+                .compress(&src, &mut f);
+            check_sum(&src, &f, Level::Max, true, true);
+            got.push((f.len(), Xxh64::hash(&f)));
+        }
+    }
+    let want: [(usize, u64); 11] = [
+        (0x201, 0x2cc1bd5e416bf8fe),
+        (0x200, 0x4042fc8d178d9d59),
+        (0x3708, 0x97d7d38317ef8d8e),
+        (0x3705, 0xecfc0739e34dcf23),
+        (0x370c, 0x2b7cde940ca43208),
+        (0x17053, 0x92e59cd77183b3da),
+        (0x17050, 0xe955ccf49e83b14b),
+        (0x72273, 0xc1a1ebcdf40952a5),
+        (0x72270, 0x355f8e654b5c992),
+        (0x26ea9, 0x6f2eff9905a92e42),
+        (0x26ea6, 0x34194b925ff316ad),
     ];
     assert!(got == want, "{got:#x?}");
 }

@@ -11,18 +11,20 @@
 //! checksum was asked and the dictionary if there is one: not on how the input was cut
 //! into writes, on a reused [`Encoder`], on the CPU or the loops chosen for it
 //! (`Encoder::new_x86_64_v3`), the pointer width or the byte order. Blocks are cut
-//! every 128 KiB of input, or sooner at [`Level::Better`] and [`Level::Best`], where the
-//! next 128 KiB alone decide. A match candidate is accepted on its distance and its bytes alone,
-//! never on what a buffer happens to hold, and the tables are cleared per frame. Costs
-//! are compared in integers. `tests/encode.rs` pins a hash of some frames.
+//! at most 128 KiB apart. Without a dictionary, [`Level::Better`] and higher
+//! levels may split earlier based on the next 128 KiB.
+//! Match validity depends on distance and byte equality, independent of buffer
+//! contents outside the window. Each frame starts with fresh table state. Costs
+//! use integer arithmetic. `tests/encode.rs` pins hashes of sample frames.
 //!
 //! ## Frames
 //!
-//! The window is 512 KiB at [`Level::Fast`] and 2 MiB at the other levels. A frame
-//! pledged no more than a window is a single segment. A frame without a pledge that
-//! fits one block declares the smallest window that holds it. A block that would not
-//! shrink is stored raw, and one of a single byte value as that byte. Every offset is
-//! smaller than the window of the level.
+//! The window is 512 KiB at [`Level::Fast`], 128 MiB at [`Level::Max`] and 2 MiB
+//! elsewhere. Offsets stay below the level's window.
+//! A pledged frame that fits the window uses a single segment. An unpledged
+//! one-block frame declares the smallest window that fits it. Blocks of repeated
+//! bytes use run-length encoding when shorter. Other blocks stay raw if
+//! compression saves no space.
 //!
 //! A frame with a dictionary declares its size and the identifier of the dictionary.
 //! Its matches reach the content of the dictionary until it has written a window, and
@@ -34,18 +36,22 @@
 //! ## Memory
 //!
 //! An [`Encoder`] grows with its frames, to about 0.8 MiB at [`Level::Fast`],
-//! 1.0 MiB at [`Level::FastDecode`], 1.4 MiB at [`Level::Better`] and 3.3 MiB at
-//! [`Level::Best`]. This includes the match tables, sequences, literals and
-//! output of one block. Frames with a dictionary at
-//! [`Level::Best`] use tables of their own, 1 MiB more. A `Writer` adds the input it holds:
-//! the frame if it is pledged and smaller, two windows and a block otherwise. An encoder
-//! in use allocates nothing once its buffers fit the largest frame.
+//! 1.0 MiB at [`Level::FastDecode`], 1.4 MiB at [`Level::Better`], 3.3 MiB at
+//! [`Level::Best`] and 290 MiB at [`Level::Max`].
+//! This covers match tables and one block of sequences, literals and output.
+//! The full [`Level::Max`] tree takes 256 MiB. Known lengths up to 16 MiB use a
+//! smaller tree, though a reused encoder keeps its allocation. Dictionary frames
+//! at [`Level::Best`] use up to 1 MiB more for separate tables. A `Writer` also
+//! buffers up to two windows and a block of input, or the pledged size if smaller.
+//! Serial encoding reuses these buffers without allocating once they fit.
 
 use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "std")]
 use std::io::{self, Write};
 
 mod dict;
+mod far;
+mod opt;
 mod train;
 
 pub use dict::EncoderDictionary;
@@ -79,6 +85,11 @@ pub enum Level {
     /// window. Each position checks the repeat offsets and up to 16 row entries, 8 once
     /// a match is held. A frame of one block searches whole rows.
     Best,
+    /// Searches a binary tree over the last 32 MiB, repeat offsets and sampled
+    /// long-distance matches within a 128 MiB window. Prices paths through matches
+    /// of at least three bytes using earlier symbol counts. The slowest level, with the
+    /// largest encoder (about 290 MiB at full size).
+    Max,
 }
 
 struct Params {
@@ -116,6 +127,11 @@ impl Level {
             Level::FastDecode => Params {
                 window_log: 21,
                 short_log: LIGHT_TABLE_LOG,
+                long_log: 0,
+            },
+            Level::Max => Params {
+                window_log: far::WINDOW_LOG,
+                short_log: 0,
                 long_log: 0,
             },
         }
@@ -1598,7 +1614,7 @@ impl Parsed<'_> {
         } else {
             offset_value(&mut self.reps, off as u32, at == anchor)
         };
-        // A match is of four bytes or more: a block has room for all of its own.
+        // The level's minimum match length bounds the number of sequences per block.
         self.seqs[self.nseqs] = Seq::lengths((at - anchor) as u32, len as u32, of);
         self.nseqs += 1;
     }
@@ -2697,6 +2713,10 @@ struct Core {
     lits: Vec<u8>,
     /// The table of [`Level::Best`].
     rows: Vec<Row>,
+    /// Long-distance matches in the current block.
+    matches: Vec<far::Match>,
+    /// The tables of [`Level::Max`].
+    max: Box<opt::State>,
     /// The block being written, header included, at [`OFF`].
     blk: Vec<u8>,
     ent: Box<Entropy>,
@@ -2732,6 +2752,8 @@ impl Core {
             seqs: Vec::new(),
             lits: Vec::new(),
             rows: Vec::new(),
+            matches: Vec::new(),
+            max: Box::new(opt::State::new()),
             blk: Vec::new(),
             ent: Entropy::new(),
         }
@@ -2743,12 +2765,15 @@ impl Core {
             + size_of::<Seq>() * self.seqs.capacity()
             + self.lits.capacity()
             + size_of::<Row>() * self.rows.capacity()
+            + size_of::<far::Match>() * self.matches.capacity()
+            + self.max.size()
             + self.blk.capacity()
             + size_of::<Entropy>()
     }
 
-    /// Starts a frame, of `only` bytes if it is known to hold a single block.
-    fn reset(&mut self, only: Option<usize>) {
+    /// Starts a frame of length `len` if known. `only` gives the length when
+    /// the entire frame fits in one block.
+    fn reset(&mut self, only: Option<usize>, len: Option<u64>) {
         let p = self.level.params();
         // A table larger than the input would cost more to clear than it saves.
         let fit = |log: u32| match only {
@@ -2789,6 +2814,8 @@ impl Core {
         if let (Some(len), Level::Better, true) = (only, self.level, self.short_log >= BETTER_HALF)
         {
             self.keep(len);
+        } else if self.level == Level::Max {
+            self.max.reset(only, len);
         } else if rows {
             let n = 1usize << self.short_log;
             if self.rows.len() < n {
@@ -2899,6 +2926,24 @@ impl Core {
         }
     }
 
+    /// Writes a block without a dictionary. Levels with long-distance matches
+    /// index sampled positions in `far` and collect matches in `self.matches`.
+    fn plain_block(
+        &mut self,
+        far: &mut far::Table,
+        buf: &[u8],
+        start: usize,
+        end: usize,
+        base: u32,
+        last: bool,
+    ) -> usize {
+        if self.level == Level::Max {
+            self.matches.clear();
+            far.find(&buf[..end], start, base, &mut self.matches);
+        }
+        self.block(buf, start, end, base, last, None)
+    }
+
     /// Writes `buf[start..end]` as one block into `blk`, where `base` is the stream
     /// position of `buf[0]`. Returns the length of the block with its header.
     fn block(
@@ -2990,6 +3035,8 @@ impl Core {
         let len = end - start;
         let min = if self.level == Level::FastDecode && dict.is_none() {
             LIGHT_REPEAT
+        } else if self.level == Level::Max && dict.is_none() {
+            3
         } else {
             4
         };
@@ -3016,6 +3063,8 @@ impl Core {
                 log => &mut self.long[..1 << log],
             };
             (self.kernels.dict)(r, buf, start, end, short, long, &mut p)
+        } else if self.level == Level::Max {
+            opt::parse(&mut self.max, buf, start, end, base, &self.matches, &mut p)
         } else if self.level == Level::Best {
             let mut rows = Rows {
                 rows: &mut self.rows[..1 << self.short_log],
@@ -3080,9 +3129,9 @@ fn next_block(level: Level, ahead: &[u8]) -> usize {
 /// Where to end the block that starts `ahead`, the [`BLOCK_MAX`] bytes after the last
 /// block when more input follows them: before the first chunk whose bytes are
 /// distributed unlike those before it, so that each block gets entropy tables that fit
-/// it. Only [`Level::Better`] and [`Level::Best`] cut blocks short.
+/// it. Levels from [`Level::Better`] up cut blocks short.
 fn block_len(level: Level, ahead: &[u8]) -> usize {
-    if !matches!(level, Level::Better | Level::Best) {
+    if !matches!(level, Level::Better | Level::Best | Level::Max) {
         return ahead.len();
     }
     let count = |chunk: &[u8]| {
@@ -3191,6 +3240,8 @@ fn frame_header(
 /// takes less.
 pub struct Encoder {
     core: Core,
+    /// The long-distance matches of [`Level::Max`].
+    far: far::Table,
     /// The input not yet written and the window before it.
     buf: Vec<u8>,
     /// End of the input already written as blocks.
@@ -3219,6 +3270,7 @@ impl Encoder {
     fn with_kernels(level: Level, kernels: &'static Kernels) -> Self {
         Encoder {
             core: Core::new(level, kernels),
+            far: far::Table::default(),
             buf: Vec::new(),
             done: 0,
             base: 0,
@@ -3327,7 +3379,7 @@ impl Encoder {
 
     /// Heap bytes retained: what keeping this encoder costs.
     pub fn size(&self) -> usize {
-        self.core.size() + self.buf.capacity()
+        self.core.size() + self.far.size() + self.buf.capacity()
     }
 
     /// Frees every buffer if more than `max` bytes are retained.
@@ -3403,12 +3455,15 @@ impl Encoder {
             dst.extend_from_slice(&self.empty()[..self.empty_len()]);
             return;
         }
-        let mut header = self.open(src.len().min(BLOCK_MAX), src.len() <= BLOCK_MAX);
+        let len = Some(src.len() as u64);
+        let mut header = self.open(src.len().min(BLOCK_MAX), src.len() <= BLOCK_MAX, len);
         let mut at = 0;
         while at < src.len() {
             let end = at + next_block(self.core.level, &src[at..]);
             // Positions wrap as they do in a stream.
-            let mut n = self.core.block(src, at, end, 0, end == src.len(), None);
+            let mut n = self
+                .core
+                .plain_block(&mut self.far, src, at, end, 0, end == src.len());
             if self.checksum {
                 self.hash.update(&src[at..end]);
                 if end == src.len() {
@@ -3459,12 +3514,15 @@ impl Encoder {
         (2 << self.core.level.params().window_log) + BLOCK_MAX
     }
 
-    /// Starts the frame, whose first block is `first` bytes and may be the `last`, and
-    /// writes its header before [`OFF`]. Returns the length of the header.
-    fn open(&mut self, first: usize, last: bool) -> usize {
+    /// Writes the header before [`OFF`] and returns its length. `len` is the frame
+    /// length if known. `first` bounds the first block size, and `last` marks a single block.
+    fn open(&mut self, first: usize, last: bool, len: Option<u64>) -> usize {
         self.started = true;
         let only = last.then_some(first);
-        self.core.reset(only);
+        self.core.reset(only, len);
+        if self.core.level == Level::Max {
+            self.far.reset(only);
+        }
         let mut window_log = self.core.level.params().window_log;
         // A frame that declares no size still tells a decoder how little it needs.
         if let (None, Some(n)) = (self.pledged, only) {
@@ -3485,11 +3543,11 @@ impl Encoder {
         let header = if self.started {
             0
         } else {
-            self.open(end - self.done, last)
+            self.open(end - self.done, last, self.pledged)
         };
-        let mut n = self
-            .core
-            .block(&self.buf, self.done, end, self.base, last, None);
+        let mut n =
+            self.core
+                .plain_block(&mut self.far, &self.buf, self.done, end, self.base, last);
         if self.checksum {
             self.hash.update(&self.buf[self.done..end]);
             if last {

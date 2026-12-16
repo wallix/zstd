@@ -8,7 +8,13 @@ use zstd_codec::{
     Decoder, Dictionary, Encoder, EncoderDictionary, Error, Level, TrainError, frame_info, train,
 };
 
-const LEVELS: [Level; 4] = [Level::Fast, Level::Better, Level::Best, Level::FastDecode];
+const LEVELS: [Level; 5] = [
+    Level::Fast,
+    Level::Better,
+    Level::Best,
+    Level::FastDecode,
+    Level::Max,
+];
 
 struct Rng(u64);
 
@@ -100,7 +106,7 @@ fn decode(frame: &[u8], dict: Option<&Dictionary>, len: usize) -> Result<Vec<u8>
 /// Compresses `src` with `dict` at every level, with and without a checksum, with a
 /// fresh encoder and a used one of another level, and decodes each frame with both
 /// decoders. Returns the frames without checksum.
-fn round_trip(dict: &[u8], src: &[u8], used: &mut Encoder) -> [Vec<u8>; 4] {
+fn round_trip(dict: &[u8], src: &[u8], used: &mut Encoder) -> [Vec<u8>; LEVELS.len()] {
     let plain = Dictionary::new(dict).unwrap();
     LEVELS.map(|level| {
         let prepared = EncoderDictionary::from_dictionary(&plain, level);

@@ -78,7 +78,13 @@ fn decoders() -> Vec<fn() -> Decoder> {
 /// An encoder of each path this processor supports, at each level.
 fn encoders() -> Vec<(Level, Encoder)> {
     let mut v = Vec::new();
-    for level in [Level::Fast, Level::Better, Level::Best, Level::FastDecode] {
+    for level in [
+        Level::Fast,
+        Level::Better,
+        Level::Best,
+        Level::FastDecode,
+        Level::Max,
+    ] {
         v.push((level, Encoder::new(level)));
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if cpu::x86_64_v3_available() {
