@@ -3068,6 +3068,15 @@ const SPLIT_CHUNK: usize = 8 << 10;
 /// Bytes between those counted in a chunk.
 const SPLIT_STEP: usize = 16;
 
+/// Returns the next block length for both slices and writers. A writer buffers
+/// more than [`BLOCK_MAX`] bytes before emitting a nonfinal block.
+fn next_block(level: Level, ahead: &[u8]) -> usize {
+    match ahead.get(..BLOCK_MAX) {
+        Some(head) if ahead.len() > BLOCK_MAX => block_len(level, head),
+        _ => ahead.len(),
+    }
+}
+
 /// Where to end the block that starts `ahead`, the [`BLOCK_MAX`] bytes after the last
 /// block when more input follows them: before the first chunk whose bytes are
 /// distributed unlike those before it, so that each block gets entropy tables that fit
@@ -3397,10 +3406,7 @@ impl Encoder {
         let mut header = self.open(src.len().min(BLOCK_MAX), src.len() <= BLOCK_MAX);
         let mut at = 0;
         while at < src.len() {
-            let end = match src.get(at..at + BLOCK_MAX) {
-                Some(ahead) if at + BLOCK_MAX < src.len() => at + block_len(self.core.level, ahead),
-                _ => src.len(),
-            };
+            let end = at + next_block(self.core.level, &src[at..]);
             // Positions wrap as they do in a stream.
             let mut n = self.core.block(src, at, end, 0, end == src.len(), None);
             if self.checksum {
@@ -3517,9 +3523,8 @@ impl Encoder {
             data = &data[take..];
             // A block is written once it is known not to be the last.
             while self.buf.len() - self.done > BLOCK_MAX {
-                let ahead = &self.buf[self.done..self.done + BLOCK_MAX];
-                let end = self.done + block_len(self.core.level, ahead);
-                self.emit(w, end, false)?;
+                let len = next_block(self.core.level, &self.buf[self.done..]);
+                self.emit(w, self.done + len, false)?;
             }
         }
         Ok(())
