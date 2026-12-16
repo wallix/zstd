@@ -27,6 +27,7 @@ fn window(level: Level) -> usize {
         Level::Better => 1 << 21,
         Level::Best => 1 << 21,
         Level::FastDecode => 1 << 21,
+        level => panic!("no window for {level:?}"),
     }
 }
 

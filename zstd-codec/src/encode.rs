@@ -60,7 +60,11 @@ use super::{
 const EMPTY: [u8; 9] = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00];
 
 /// Compression effort.
+///
+/// Matches outside this crate need a wildcard arm so new levels can be added
+/// without breaking callers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Level {
     /// Frames that decode fast. Uses raw literals, eight-byte hashes, six-byte repeat
     /// matches, small sequence tables and a 2 MiB window. The frames are larger than
