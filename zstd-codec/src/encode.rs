@@ -13,14 +13,15 @@
 //! (`Encoder::new_x86_64_v3`), the pointer width or the byte order. Blocks are cut
 //! at most 128 KiB apart. Without a dictionary, [`Level::Better`] and higher
 //! levels may split earlier based on the next 128 KiB.
+//! [`Level::Strong`] also ends a block at each 4 MiB job boundary.
 //! Match validity depends on distance and byte equality, independent of buffer
 //! contents outside the window. Each frame starts with fresh table state. Costs
 //! use integer arithmetic. `tests/encode.rs` pins hashes of sample frames.
 //!
 //! ## Frames
 //!
-//! The window is 512 KiB at [`Level::Fast`], 128 MiB at [`Level::Max`] and 2 MiB
-//! elsewhere. Offsets stay below the level's window.
+//! The window is 512 KiB at [`Level::Fast`], 128 MiB at [`Level::Strong`] and
+//! [`Level::Max`], and 2 MiB elsewhere. Offsets stay below the level's window.
 //! A pledged frame that fits the window uses a single segment. An unpledged
 //! one-block frame declares the smallest window that fits it. Blocks of repeated
 //! bytes use run-length encoding when shorter. Other blocks stay raw if
@@ -37,7 +38,7 @@
 //!
 //! An [`Encoder`] grows with its frames, to about 0.8 MiB at [`Level::Fast`],
 //! 1.0 MiB at [`Level::FastDecode`], 1.4 MiB at [`Level::Better`], 3.3 MiB at
-//! [`Level::Best`] and 290 MiB at [`Level::Max`].
+//! [`Level::Best`], 22 MiB at [`Level::Strong`] and 290 MiB at [`Level::Max`].
 //! This covers match tables and one block of sequences, literals and output.
 //! The full [`Level::Max`] tree takes 256 MiB. Known lengths up to 16 MiB use a
 //! smaller tree, though a reused encoder keeps its allocation. Dictionary frames
@@ -51,6 +52,7 @@ use std::io::{self, Write};
 
 mod dict;
 mod far;
+mod jobs;
 mod opt;
 mod train;
 
@@ -85,6 +87,10 @@ pub enum Level {
     /// window. Each position checks the repeat offsets and up to 16 row entries, 8 once
     /// a match is held. A frame of one block searches whole rows.
     Best,
+    /// Uses the row search of [`Level::Best`] within 8 MiB, three-byte repeat
+    /// matches and sampled long-distance matches within a 128 MiB window.
+    /// Encodes 4 MiB jobs and retains about 22 MiB.
+    Strong,
     /// Searches a binary tree over the last 32 MiB, repeat offsets and sampled
     /// long-distance matches within a 128 MiB window. Prices paths through matches
     /// of at least three bytes using earlier symbol counts. The slowest level, with the
@@ -127,6 +133,11 @@ impl Level {
             Level::FastDecode => Params {
                 window_log: 21,
                 short_log: LIGHT_TABLE_LOG,
+                long_log: 0,
+            },
+            Level::Strong => Params {
+                window_log: far::WINDOW_LOG,
+                short_log: 16,
                 long_log: 0,
             },
             Level::Max => Params {
@@ -2277,6 +2288,9 @@ const BEST_BLOCK_TRIES: [u32; 2] = [ROW as u32; 2];
 const BEST_SHORT_FRAME: usize = 16 << 10;
 /// A match this long is taken without looking for a better one after it.
 const BEST_ENOUGH: usize = 96;
+/// The row search at Strong reaches this far. Repeat offsets and long-distance
+/// matches reach the whole window.
+const STRONG_NEAR: usize = 8 << 20;
 /// What a match must be worth more than the one held, for each byte it starts later.
 const BEST_LATE: i64 = 3;
 /// Positions before a match's end that are entered in the table.
@@ -2356,17 +2370,18 @@ fn candidates_v3(row: &Row, tag: u8, tries: u32) -> (u32, u32) {
     (_pdep_u32((1 << tries) - 1, bits), 0)
 }
 
-/// The table of the best level.
+/// Search rows and long-distance matches for the current block.
 struct Rows<'a> {
     rows: &'a mut [Row],
+    matches: &'a [far::Match],
     /// Candidates checked in a row that is not of the full table: [`BEST_TRIES`].
     tries: [u32; 2],
     /// The bits of a hash below its row and tag in such a table.
     shift: u32,
 }
 
-/// Bytes hashed where a frame is one block: its matches are nearer, and the shortest
-/// pay for their offsets.
+/// Hash width for Strong and for single-block Best frames, where offsets
+/// are short enough to make even the shortest matches worthwhile.
 const BEST_BLOCK_BYTES: u32 = 4;
 
 /// The hash of the best level, a row above a tag: the high bits of the product, down to
@@ -2389,10 +2404,9 @@ fn best_touch(rows: &[Row], h: u32) {
     }
 }
 
-/// Enters the positions `from..to`, which have eight bytes, but the last
-/// [`BEST_INSERT`] at most.
+/// Inserts up to the last `LIMIT` positions in `from..to`. Each needs eight bytes.
 #[inline(always)]
-fn best_enter<const FULL: bool>(
+fn best_enter<const FULL: bool, const LIMIT: usize>(
     rows: &mut [Row],
     shift: u32,
     data: &[u8],
@@ -2401,7 +2415,7 @@ fn best_enter<const FULL: bool>(
     to: usize,
 ) {
     let mask = rows.len().wrapping_sub(1);
-    for q in from.max(to.saturating_sub(BEST_INSERT))..to {
+    for q in from.max(to.saturating_sub(LIMIT))..to {
         let h = best_hash::<FULL>(word(data, q), shift);
         rows[slot(h) & mask].push(base.wrapping_add(q as u32), h as u8);
     }
@@ -2472,7 +2486,7 @@ fn agree(buf: &[u8], a: usize, b: usize, v: u64) -> usize {
 /// [`candidates`], or does as much.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn best<const FULL: bool>(
+fn best<const FULL: bool, const STRONG: bool>(
     buf: &[u8],
     start: usize,
     end: usize,
@@ -2493,8 +2507,11 @@ fn best<const FULL: bool>(
     let Some(limit) = data.len().checked_sub(9) else {
         return low + anchor;
     };
+    // Strong takes repeat matches of three bytes.
+    let repeat_mask = if STRONG { 0x00FF_FFFF } else { 0xFFFF_FFFF };
     let max_tries = if FULL { BEST_TRIES } else { rows.tries };
     let shift = rows.shift;
+    let mut matches = rows.matches;
     let rows = &mut *rows.rows;
     let mask = rows.len().wrapping_sub(1);
     // Positions below this are entered: all but the last bytes of the block before,
@@ -2512,13 +2529,15 @@ fn best<const FULL: bool>(
             // worth more.
             let v = word(data, q);
             let (mut l, mut o, mut k) = (0usize, 0usize, NEW);
-            let mut g = i64::MIN;
+            // Reject low-scoring short matches at Strong. A four-byte match
+            // needs a new offset below 32 KiB to clear this threshold.
+            let mut g = if STRONG { -3 } else { i64::MIN };
             for (i, rep) in reps.into_iter().enumerate() {
                 let rep = rep as usize;
                 // The first is no repeat offset right after a match.
                 if (i > 0 || q > anchor) && rep <= q {
                     let d = word(data, q - rep) ^ v;
-                    if d as u32 == 0 {
+                    if d & repeat_mask == 0 {
                         let rl = if d != 0 {
                             (d.trailing_zeros() >> 3) as usize
                         } else {
@@ -2537,9 +2556,11 @@ fn best<const FULL: bool>(
             // The row is fetched while the positions before it are entered, and that of
             // the next position, the likeliest to be searched after this one, during
             // this search.
-            if next < q {
+            // After 1 KiB of literals, Strong stops indexing skipped positions.
+            // The sparse index can still find long copies.
+            if next < q && (!STRONG || ip - anchor < 1024) {
                 best_touch(rows, h);
-                best_enter::<FULL>(rows, shift, data, base, next, q);
+                best_enter::<FULL, BEST_INSERT>(rows, shift, data, base, next, q);
             }
             best_touch(rows, best_hash::<FULL>(word(data, q + 1), shift));
             let row = &mut rows[slot(h) & mask];
@@ -2553,7 +2574,7 @@ fn best<const FULL: bool>(
                     .max(((value + BEST_LATE * (q - at) as i64 + 4) >> 2).max(0) as usize)
             };
             // Offsets of the window that are in the block.
-            let reach = q.min(window - 1);
+            let reach = q.min(if STRONG { STRONG_NEAR - 1 } else { window - 1 });
             let (mut bits, rest) = candidates(row, h as u8, max_tries[usize::from(len != 0)]);
             // A longer match agrees at the four bytes that end past the length to beat.
             if q + over < data.len() {
@@ -2587,11 +2608,23 @@ fn best<const FULL: bool>(
                     tail = half(data, q + over - 3);
                 }
             }
+            if STRONG
+                && let Some((ml, d)) = far::at(&mut matches, q - start)
+                && ml >= 4
+                && gain(ml as usize, d as usize, NEW) > g
+            {
+                (l, o, k) = (ml as usize, d as usize, NEW);
+                g = gain(l, o, k);
+            }
             row.push(pos, h as u8);
             next = q + 1;
             if l == 0 {
                 if len == 0 {
                     ip += 1 + ((ip - anchor) >> (SKIP_LOG + 2));
+                    // A run of literals does not skip the next long-distance match.
+                    if STRONG && let Some(m) = matches.first() {
+                        ip = ip.min((start + m.start as usize).max(q + 1));
+                    }
                     continue 'scan;
                 }
             } else if len == 0 || g > value + BEST_LATE * (q - at) as i64 {
@@ -2624,7 +2657,7 @@ fn best<const FULL: bool>(
         }
     }
     let to = limit + 1;
-    best_enter::<FULL>(rows, shift, data, base, next.min(to), to);
+    best_enter::<FULL, BEST_INSERT>(rows, shift, data, base, next.min(to), to);
     low + anchor
 }
 
@@ -2661,6 +2694,7 @@ struct Kernels {
     better_kept: FindBetter,
     best: FindBest,
     best_full: FindBest,
+    strong: FindBest,
     sequences: WriteSeqs,
     huffman: WriteHuf,
     dict: FindDict,
@@ -2676,10 +2710,13 @@ impl Kernels {
         better_full: better::<BETTER_FULL, false, false>,
         better_kept: better::<BETTER_FULL, true, false>,
         best: |buf, start, end, base, window, rows, parsed| {
-            best::<false>(buf, start, end, base, window, rows, parsed, candidates)
+            best::<false, false>(buf, start, end, base, window, rows, parsed, candidates)
         },
         best_full: |buf, start, end, base, window, rows, parsed| {
-            best::<true>(buf, start, end, base, window, rows, parsed, candidates)
+            best::<true, false>(buf, start, end, base, window, rows, parsed, candidates)
+        },
+        strong: |buf, start, end, base, window, rows, parsed| {
+            best::<false, true>(buf, start, end, base, window, rows, parsed, candidates)
         },
         sequences: Entropy::sequences::<false>,
         huffman: huf_streams,
@@ -2711,7 +2748,7 @@ struct Core {
     reps: [u32; 3],
     seqs: Vec<Seq>,
     lits: Vec<u8>,
-    /// The table of [`Level::Best`].
+    /// The table of [`Level::Best`] and [`Level::Strong`].
     rows: Vec<Row>,
     /// Long-distance matches in the current block.
     matches: Vec<far::Match>,
@@ -2785,7 +2822,7 @@ impl Core {
             None => log,
         };
         self.use_positions16 = self.level == Level::Fast && only.is_some_and(|n| n <= 1 << 16);
-        let rows = self.level == Level::Best;
+        let rows = matches!(self.level, Level::Best | Level::Strong);
         self.short_log = if self.level == Level::FastDecode {
             // A single block needs at most one slot per pair of input bytes.
             only.map_or(p.short_log, |n| {
@@ -2937,7 +2974,10 @@ impl Core {
         base: u32,
         last: bool,
     ) -> usize {
-        if self.level == Level::Max {
+        if self.level == Level::Strong && start != 0 && jobs::boundary(base, start) {
+            self.start_job(buf, start, base);
+        }
+        if matches!(self.level, Level::Strong | Level::Max) {
             self.matches.clear();
             far.find(&buf[..end], start, base, &mut self.matches);
         }
@@ -3035,7 +3075,7 @@ impl Core {
         let len = end - start;
         let min = if self.level == Level::FastDecode && dict.is_none() {
             LIGHT_REPEAT
-        } else if self.level == Level::Max && dict.is_none() {
+        } else if matches!(self.level, Level::Strong | Level::Max) && dict.is_none() {
             3
         } else {
             4
@@ -3065,13 +3105,16 @@ impl Core {
             (self.kernels.dict)(r, buf, start, end, short, long, &mut p)
         } else if self.level == Level::Max {
             opt::parse(&mut self.max, buf, start, end, base, &self.matches, &mut p)
-        } else if self.level == Level::Best {
+        } else if matches!(self.level, Level::Best | Level::Strong) {
             let mut rows = Rows {
                 rows: &mut self.rows[..1 << self.short_log],
+                matches: &self.matches,
                 tries: BEST_BLOCK_TRIES,
                 shift: 64 - TAG_LOG - self.short_log,
             };
-            let search = if self.short_log == Level::Best.params().short_log {
+            let search = if self.level == Level::Strong {
+                self.kernels.strong
+            } else if self.short_log == Level::Best.params().short_log {
                 self.kernels.best_full
             } else {
                 self.kernels.best
@@ -3117,9 +3160,16 @@ const SPLIT_CHUNK: usize = 8 << 10;
 /// Bytes between those counted in a chunk.
 const SPLIT_STEP: usize = 16;
 
-/// Returns the next block length for both slices and writers. A writer buffers
-/// more than [`BLOCK_MAX`] bytes before emitting a nonfinal block.
-fn next_block(level: Level, ahead: &[u8]) -> usize {
+/// Returns the block length at stream position `pos` for slices and writers.
+/// A writer normally buffers more than [`BLOCK_MAX`] bytes before emitting a
+/// nonfinal block. At [`Level::Strong`], even the last buffered bytes may need
+/// splitting at a job boundary.
+fn next_block(level: Level, ahead: &[u8], pos: u32) -> usize {
+    let ahead = if level == Level::Strong {
+        &ahead[..ahead.len().min(jobs::remaining(pos))]
+    } else {
+        ahead
+    };
     match ahead.get(..BLOCK_MAX) {
         Some(head) if ahead.len() > BLOCK_MAX => block_len(level, head),
         _ => ahead.len(),
@@ -3131,7 +3181,10 @@ fn next_block(level: Level, ahead: &[u8]) -> usize {
 /// distributed unlike those before it, so that each block gets entropy tables that fit
 /// it. Levels from [`Level::Better`] up cut blocks short.
 fn block_len(level: Level, ahead: &[u8]) -> usize {
-    if !matches!(level, Level::Better | Level::Best | Level::Max) {
+    if !matches!(
+        level,
+        Level::Better | Level::Best | Level::Strong | Level::Max
+    ) {
         return ahead.len();
     }
     let count = |chunk: &[u8]| {
@@ -3240,7 +3293,7 @@ fn frame_header(
 /// takes less.
 pub struct Encoder {
     core: Core,
-    /// The long-distance matches of [`Level::Max`].
+    /// The long-distance matches of [`Level::Strong`] and [`Level::Max`].
     far: far::Table,
     /// The input not yet written and the window before it.
     buf: Vec<u8>,
@@ -3322,7 +3375,7 @@ impl Encoder {
                     )
                 },
                 best: |buf, start, end, base, window, rows, parsed| {
-                    best::<false>(
+                    best::<false, false>(
                         buf,
                         start,
                         end,
@@ -3334,7 +3387,19 @@ impl Encoder {
                     )
                 },
                 best_full: |buf, start, end, base, window, rows, parsed| {
-                    best::<true>(
+                    best::<true, false>(
+                        buf,
+                        start,
+                        end,
+                        base,
+                        window,
+                        rows,
+                        parsed,
+                        |row, tag, tries| candidates_v3(row, tag, tries),
+                    )
+                },
+                strong: |buf, start, end, base, window, rows, parsed| {
+                    best::<false, true>(
                         buf,
                         start,
                         end,
@@ -3459,7 +3524,7 @@ impl Encoder {
         let mut header = self.open(src.len().min(BLOCK_MAX), src.len() <= BLOCK_MAX, len);
         let mut at = 0;
         while at < src.len() {
-            let end = at + next_block(self.core.level, &src[at..]);
+            let end = at + next_block(self.core.level, &src[at..], at as u32);
             // Positions wrap as they do in a stream.
             let mut n = self
                 .core
@@ -3520,7 +3585,7 @@ impl Encoder {
         self.started = true;
         let only = last.then_some(first);
         self.core.reset(only, len);
-        if self.core.level == Level::Max {
+        if matches!(self.core.level, Level::Strong | Level::Max) {
             self.far.reset(only);
         }
         let mut window_log = self.core.level.params().window_log;
@@ -3581,7 +3646,8 @@ impl Encoder {
             data = &data[take..];
             // A block is written once it is known not to be the last.
             while self.buf.len() - self.done > BLOCK_MAX {
-                let len = next_block(self.core.level, &self.buf[self.done..]);
+                let pos = self.base.wrapping_add(self.done as u32);
+                let len = next_block(self.core.level, &self.buf[self.done..], pos);
                 self.emit(w, self.done + len, false)?;
             }
         }
@@ -3591,6 +3657,12 @@ impl Encoder {
     fn end<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
         if self.total == 0 {
             return w.write_all(&self.empty()[..self.empty_len()]);
+        }
+        // The input left may cross the end of a job.
+        let pos = self.base.wrapping_add(self.done as u32);
+        let len = next_block(self.core.level, &self.buf[self.done..], pos);
+        if self.done + len < self.buf.len() {
+            self.emit(w, self.done + len, false)?;
         }
         self.emit(w, self.buf.len(), true)
     }

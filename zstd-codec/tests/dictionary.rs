@@ -8,11 +8,12 @@ use zstd_codec::{
     Decoder, Dictionary, Encoder, EncoderDictionary, Error, Level, TrainError, frame_info, train,
 };
 
-const LEVELS: [Level; 5] = [
+const LEVELS: [Level; 6] = [
     Level::Fast,
     Level::Better,
     Level::Best,
     Level::FastDecode,
+    Level::Strong,
     Level::Max,
 ];
 

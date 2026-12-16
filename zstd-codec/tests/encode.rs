@@ -19,11 +19,12 @@ const BLOCK: usize = 128 << 10;
 /// What the reference decoder accepts by default, and the readers of the callers.
 #[cfg(feature = "std")]
 const MAX_WINDOW: u64 = 1 << 27;
-const LEVELS: [Level; 5] = [
+const LEVELS: [Level; 6] = [
     Level::Fast,
     Level::Better,
     Level::Best,
     Level::FastDecode,
+    Level::Strong,
     Level::Max,
 ];
 
@@ -33,7 +34,7 @@ fn window(level: Level) -> usize {
         Level::Better => 1 << 21,
         Level::Best => 1 << 21,
         Level::FastDecode => 1 << 21,
-        Level::Max => 1 << 27,
+        Level::Strong | Level::Max => 1 << 27,
         level => panic!("no window for {level:?}"),
     }
 }
@@ -830,11 +831,12 @@ fn reuse_and_errors() {
             assert!(f == want[1]);
             state = s;
             assert_eq!(state.level(), level);
-            // A frame of unknown length at Max takes its whole binary tree.
-            let most = if level == Level::Max {
-                300 << 20
-            } else {
-                8 << 20
+            // The unpledged 3 MB input needs the full tree at Max. Strong
+            // buffers the input, well below its 128 MiB window.
+            let most = match level {
+                Level::Max => 300 << 20,
+                Level::Strong => 32 << 20,
+                _ => 8 << 20,
             };
             assert!(state.size() < most, "{level:?}: {}", state.size());
         }
@@ -1064,4 +1066,38 @@ fn golden_max() {
         (0x26ea6, 0x34194b925ff316ad),
     ];
     assert!(got == want, "{got:#x?}");
+}
+
+/// Covers raw, single-byte and compressed blocks, a copy from the first job
+/// beyond row search range and a short final block just past a job boundary.
+#[test]
+fn golden_strong() {
+    let mut rng = Rng(0x005E_ED27);
+    let mut src = Vec::new();
+    rng.fill(&mut src, 2 * BLOCK);
+    for job in 1..=4 {
+        src.resize((job << 22) - 48_000, job as u8);
+        src.extend(data(&mut rng, 48_000, 4));
+        if job == 3 {
+            src.extend_from_within(..2 * BLOCK);
+        } else if job == 1 {
+            rng.fill(&mut src, BLOCK);
+        }
+    }
+    src.extend_from_slice(b"last short block");
+    let mut enc = Encoder::new(Level::Strong).with_checksum(true);
+    let mut serial = Vec::new();
+    enc.compress(&src, &mut serial);
+    check_sum(&src, &serial, Level::Strong, true, true);
+    assert!(serial.len() < 4 * BLOCK);
+    #[cfg(feature = "std")]
+    for cut in [39_997, BLOCK + 1, usize::MAX] {
+        let (stream, e) = write(&src, true, cut, enc);
+        assert!(stream == serial, "cut {cut}");
+        enc = e;
+    }
+    assert_eq!(
+        (serial.len(), Xxh64::hash(&serial)),
+        (446_686, 0x4d73_1398_3ce3_1068)
+    );
 }

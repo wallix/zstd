@@ -99,6 +99,7 @@ mod tests {
             zstd_codec::Level::Better,
             zstd_codec::Level::Best,
             zstd_codec::Level::FastDecode,
+            zstd_codec::Level::Strong,
             zstd_codec::Level::Max,
         ] {
             let mut chosen = super::encoder(level);

@@ -52,7 +52,7 @@ impl Level {
                 enough: 64,
                 ways: 1,
             },
-            Level::Best | Level::Max => Knobs {
+            Level::Best | Level::Strong | Level::Max => Knobs {
                 bytes: 4,
                 short_log: 17,
                 long_log: 17,

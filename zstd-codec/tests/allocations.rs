@@ -83,6 +83,7 @@ fn encoders() -> Vec<(Level, Encoder)> {
         Level::Better,
         Level::Best,
         Level::FastDecode,
+        Level::Strong,
         Level::Max,
     ] {
         v.push((level, Encoder::new(level)));
