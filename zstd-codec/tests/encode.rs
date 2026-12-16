@@ -1116,3 +1116,93 @@ fn golden_strong() {
         (446_686, 0x4d73_1398_3ce3_1068)
     );
 }
+
+/// At 20, 72 and 130 MiB, copy data from the first two blocks beyond the
+/// reach of the rows, tree and window, respectively. Both decoders must read
+/// the [`Level::Strong`] and [`Level::Max`] frames.
+#[test]
+fn long_distances() {
+    let mut rng = Rng(0x10_4D15);
+    let mut src = Vec::new();
+    rng.fill(&mut src, 2 * BLOCK);
+    src.resize(20 << 20, 0);
+    src.extend_from_within(..BLOCK);
+    src.resize(72 << 20, 0);
+    src.extend_from_within(BLOCK..2 * BLOCK);
+    src.resize(130 << 20, 0);
+    src.extend_from_within(..2 * BLOCK);
+    src.extend_from_slice(b"end");
+    for level in [Level::Strong, Level::Max] {
+        let mut f = Vec::new();
+        Encoder::new(level).compress(&src, &mut f);
+        check(&src, &f, level, true);
+        // Allow four raw blocks for the original data and the out-of-window copy.
+        assert!(f.len() < 4 * BLOCK + 10_000, "{level:?}: {}", f.len());
+    }
+}
+
+/// [`Encoder::compress_parallel`] must match [`Encoder::compress`] on empty,
+/// tiny, incompressible and multi-job inputs, including serial fallback paths.
+#[cfg(feature = "std")]
+#[test]
+fn parallel_frames() {
+    let mut rng = Rng(0x7A2A);
+    let job = 4 << 20;
+    let noise = data(&mut rng, 2 * job + 3, 3);
+    let mixed = data(&mut rng, 2 * job + 3, 11);
+    for len in [0, 1, 1000, BLOCK + 1, job, job + 1, 2 * job + 3] {
+        for (src, levels) in [
+            (&noise[..len], &[Level::Strong][..]),
+            (&mixed[..len], &[Level::Strong, Level::Best, Level::Max][..]),
+        ] {
+            for &level in levels {
+                if level == Level::Max && len > job {
+                    continue;
+                }
+                let mut want = Vec::new();
+                Encoder::new(level).compress(src, &mut want);
+                for threads in [2, 4] {
+                    let mut f = Vec::new();
+                    Encoder::new(level)
+                        .compress_parallel(src, &mut f, threads)
+                        .unwrap();
+                    assert!(f == want, "{len} bytes, {level:?}, {threads} threads");
+                }
+            }
+        }
+    }
+}
+
+/// Writer and slice frames must agree at [`Level::Strong`] and [`Level::Max`]
+/// even when long-distance matches span a buffer slide past 256 MiB.
+/// Uses about 700 MiB. Run with `cargo test --release -- --ignored window_slide`.
+#[cfg(feature = "std")]
+#[test]
+#[ignore]
+fn window_slide() {
+    let mut rng = Rng(0x511DE);
+    let mut src = data(&mut rng, 4 << 20, 11);
+    let mut at = 0;
+    while src.len() < 300 << 20 {
+        // Alternate 40 MiB and 120 MiB distances, capped by available history,
+        // between runs of zeros and fresh data.
+        let n = src.len();
+        let back = [40 << 20, 120 << 20][at % 2].min(n);
+        src.extend_from_within(n - back..n - back + (1 << 20));
+        src.resize(src.len() + (6 << 20), 0);
+        src.extend(data(&mut rng, 1 << 20, 11));
+        at += 1;
+    }
+    for level in [Level::Strong, Level::Max] {
+        for (pledged, cut) in [(true, 1 << 20), (false, 333_333)] {
+            let mut want = Vec::new();
+            match pledged {
+                true => Encoder::new(level).compress(&src, &mut want),
+                false => Encoder::new(level).compress_unsized(&src, &mut want),
+            }
+            check(&src, &want, level, pledged);
+            let (f, _) = write(&src, pledged, cut, Encoder::new(level));
+            assert!(f == want, "{level:?}, pledged {pledged}");
+        }
+    }
+}
