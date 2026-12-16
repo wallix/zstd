@@ -90,6 +90,7 @@ pub enum Level {
     /// Uses the row search of [`Level::Best`] within 8 MiB, three-byte repeat
     /// matches and sampled long-distance matches within a 128 MiB window.
     /// Encodes 4 MiB jobs and retains about 22 MiB.
+    /// With `std`, `Encoder::compress_parallel` can distribute jobs across threads.
     Strong,
     /// Searches a binary tree over the last 32 MiB, repeat offsets and sampled
     /// long-distance matches within a 128 MiB window. Prices paths through matches

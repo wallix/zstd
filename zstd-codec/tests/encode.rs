@@ -1070,6 +1070,7 @@ fn golden_max() {
 
 /// Covers raw, single-byte and compressed blocks, a copy from the first job
 /// beyond row search range and a short final block just past a job boundary.
+/// With `std`, slice, writer and parallel output must agree across thread counts.
 #[test]
 fn golden_strong() {
     let mut rng = Rng(0x005E_ED27);
@@ -1091,10 +1092,24 @@ fn golden_strong() {
     check_sum(&src, &serial, Level::Strong, true, true);
     assert!(serial.len() < 4 * BLOCK);
     #[cfg(feature = "std")]
-    for cut in [39_997, BLOCK + 1, usize::MAX] {
-        let (stream, e) = write(&src, true, cut, enc);
-        assert!(stream == serial, "cut {cut}");
-        enc = e;
+    {
+        for cut in [39_997, BLOCK + 1, usize::MAX] {
+            let (stream, e) = write(&src, true, cut, enc);
+            assert!(stream == serial, "cut {cut}");
+            enc = e;
+        }
+        let mut plain = Vec::new();
+        Encoder::new(Level::Strong).compress(&src, &mut plain);
+        for mut enc in encoders(Level::Strong) {
+            for threads in [4, 0, 1, 2, 3, 64] {
+                for (checksum, want) in [(true, &serial), (false, &plain)] {
+                    enc.set_checksum(checksum);
+                    let mut out = vec![42];
+                    enc.compress_parallel(&src, &mut out, threads).unwrap();
+                    assert!(out[0] == 42 && out[1..] == want[..], "{threads} threads");
+                }
+            }
+        }
     }
     assert_eq!(
         (serial.len(), Xxh64::hash(&serial)),
