@@ -6,6 +6,30 @@ share one version.
 
 ## [Unreleased]
 
+### Added
+
+- `Level::Strong` extends the `Best` row search with three-byte repeat matches
+  and sampled long-distance matches in 4 MiB jobs. On four package archives
+  of 43 to 226 MB, it wrote 15.8% fewer bytes than `Best` and took 1.6 times
+  as long on one thread and 0.9 times as long on four. An encoder retains
+  about 22 MiB.
+- `Level::Max` uses a binary tree over the last 32 MiB, a cost-based parser
+  and long-distance matches. On the same archives, it wrote 22.4% fewer
+  bytes than `Best` and took 33 times as long. An encoder retains up to
+  about 290 MiB.
+- Both levels use windows of up to 128 MiB. Set `max_window` to `1 << 27` on
+  a `Reader`. A `Writer` buffers up to 256 MiB plus one 128 KiB block of input.
+- With `std`, `Encoder::compress_parallel` can use up to four threads at
+  `Strong`. It produces the same bytes as `Encoder::compress` at any thread count.
+- The `zc` example in `zstd-codec-cpu` times one file at a chosen level and thread count.
+
+### Changed
+
+- **Breaking (API):** `Level` is now `#[non_exhaustive]`. Add a wildcard arm
+  when matching on it outside the crate.
+- `FastDecode`, `Fast`, `Better` and `Best` frames and trained dictionaries are
+  unchanged.
+
 ## [0.10.2] - 2026-12-14
 
 ### Added

@@ -58,8 +58,8 @@ write the last block and recover the destination and encoder.
 
 Use `zstd-codec = { version = "0.10", default-features = false }` for slice encoding
 and decoding, frame inspection, dictionaries and training with `alloc`. The default
-`std` feature enables `Reader`, `Writer`, conversions to `std::io::Error` and runtime
-CPU detection. The `zstd-codec-cpu` companion requires `std`.
+`std` feature enables `Reader`, `Writer`, `Encoder::compress_parallel`, conversions to
+`std::io::Error` and runtime CPU detection. The `zstd-codec-cpu` companion requires `std`.
 
 ## CPU selection and safety
 
@@ -81,6 +81,35 @@ implementation elsewhere. Import codec types such as `Level` and `Writer` from
 | `Fast` (default) | General-purpose, fast encoding with greedy matching. | 512 KiB |
 | `Better` | Improve compression with a second hash table and one-byte lookahead. | 2 MiB |
 | `Best` | Favor compression ratio when more encoding time and memory are available. Searches multiple candidates per position. | 2 MiB |
+| `Strong` | For large inputs with distant repetitions, such as archives. Extends the `Best` row search with three-byte repeat matches and sampled long-distance matches. Can encode 4 MiB jobs in parallel. | 128 MiB |
+| `Max` | Prioritizes compression ratio. Prices paths through matches from a binary tree over the last 32 MiB and a long-distance index. The slowest level. | 128 MiB |
+
+`Level` is non-exhaustive. Include a wildcard arm when matching on it.
+
+`Strong` and `Max` use windows of up to 128 MiB, the default limit for libzstd
+streaming decompression. Set `max_window` to `1 << 27` on a `Reader` to accept
+these frames. A `Writer` buffers up to two windows plus one block (256 MiB plus
+128 KiB), or the pledged size if smaller.
+
+An encoder retains about 22 MiB at `Strong` and up to about 290 MiB at `Max`.
+The full `Max` tree accounts for 256 MiB. For a slice or a pledged writer, the
+tree uses eight bytes per position, rounding the input length up to a power of
+two between 256 and 2^25 positions. A reused encoder keeps its allocation.
+
+With `std`, `Encoder::compress_parallel` produces the same bytes as `compress`
+for any thread count. Only `Strong` inputs larger than 4 MiB can use multiple
+threads, up to four including the caller. Each additional thread needs about
+6 MiB of tables. Each batch buffers up to two compressed jobs per thread.
+
+```rust
+use zstd_codec::{Encoder, Level};
+
+fn archive(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    Encoder::new(Level::Strong).compress_parallel(input, &mut frame, 4)?;
+    Ok(frame)
+}
+```
 
 ## Byte stability
 
@@ -161,6 +190,37 @@ every frame. These are `Decoder::size()` and `DCtx::sizeof()` after decoding
 the same frame into a caller-owned output slice. On a pledged 4 MiB prefix of
 the largest file, `Encoder::size()` was 0.80/1.40/3.27 MiB for `Fast`/`Better`/`Best`,
 versus 0.56/1.24/10.49 MiB from `CCtx::sizeof()` at levels 1/3/9.
+
+### `Strong` and `Max` on package archives
+
+The Silesia files are too small to exercise a 128 MiB window. We compressed
+each of four Debian packages' `data.tar` files into one frame without a checksum,
+using AVX2 on the same laptop. The host was shared, so compare times only
+within this table. Times are medians of three runs in seconds, except for
+`Max` (one run). All frames decoded with libzstd 1.5.7. The portable loops and
+all thread counts produced identical bytes.
+
+| Archive (MB) | `Best` | `Strong` | `Max` | `Best` s | `Strong` s, 1/2/4 threads | `Max` s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 42.6 | 15,570,215 | 12,001,344 | 10,372,850 | 0.62 | 0.96 / 0.74 / 0.52 | 19.2 |
+| 89.8 | 53,520,599 | 45,699,102 | 44,233,838 | 0.96 | 1.44 / 1.12 / 0.84 | 38.0 |
+| 137.8 | 33,287,462 | 32,074,111 | 28,883,095 | 1.66 | 2.81 / 1.89 / 1.43 | 59.1 |
+| 225.5 | 69,466,400 | 54,854,611 | 49,921,330 | 3.13 | 4.81 / 3.57 / 2.96 | 94.0 |
+| total | 171,844,676 | 144,629,168 | 133,411,113 | 6.36 | 10.02 / 7.32 / 5.74 | 210.4 |
+
+Across all four archives, `Strong` wrote 15.8% fewer bytes than `Best` and took
+1.6 times as long on one thread and 0.9 times as long on four. `Max` wrote
+22.4% fewer bytes than `Best` and took 33 times as long. Fixed job boundaries
+cost `Strong` 0.5% compared with the same search over the whole input.
+
+`Encoder::size()` was 22.0 MiB at `Strong` and 289.2 MiB at `Max`. The peak memory of
+the process, input and output included, was 77–293 MiB at `Strong` on one thread,
+27–45 MiB more on four, and 343–555 MiB at `Max`.
+
+To reproduce, run
+`cargo run --release -p zstd-codec-cpu --example zc -- strong data.tar data.tar.zst 4`.
+The arguments specify the level, input, output and thread count. Append
+`portable` for the portable loops.
 
 ## Requirements and license
 
