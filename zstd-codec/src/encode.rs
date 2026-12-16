@@ -85,9 +85,8 @@ struct Params {
     long_log: u32,
 }
 
-// An offset is written after a match length in at most 56 bits, 16 of them for the
-// length; and a table entry of the first two levels holds 24 bits of a position, which
-// tell distances below a window.
+// Packed entries store the low 24 bits of each position. That suffices to
+// distinguish all distances within these windows.
 const _: () = assert!(Level::Fast.params().window_log < 24);
 const _: () = assert!(Level::Better.params().window_log < 24);
 const _: () = assert!(Level::Best.params().window_log < 24);
@@ -1135,7 +1134,15 @@ impl Seq {
         } else {
             sink.add(fse, nf);
             sink.flush();
-            sink.add(extra, bits);
+            // With both lengths at least 32 KiB and an offset value of 2^26 or
+            // more, a sequence can need 58 extra bits. A flush guarantees room for 56.
+            if bits > 56 {
+                sink.add(extra & 0xFFFF_FFFF, 32);
+                sink.flush();
+                sink.add(extra >> 32, bits - 32);
+            } else {
+                sink.add(extra, bits);
+            }
         }
         sink.flush();
     }
@@ -3716,5 +3723,32 @@ mod tests {
         let kraft: u32 = (0..24).map(|s| 1 << (HUF_MAX - (huf.tab[s] >> 16))).sum();
         assert_eq!(kraft, 1 << HUF_MAX);
         assert!(decoded(&lits, &[], lits.len()) == lits);
+    }
+
+    /// All 57 extra bits (16 literal length, 15 match length, 26 offset) follow
+    /// the state bits intact for every initial bit alignment.
+    #[test]
+    fn widest_sequence() {
+        let (ll, ml, of) = (65_536 + 0x1234, 32_771 + 0x2345, (1 << 26) + 0x2AB_CDEF);
+        for seq in [
+            Seq::make::<false>(ll, ml, of),
+            Seq::make::<true>(ll, ml, of),
+        ] {
+            let bits = u32::from(seq.codes[3]);
+            assert_eq!(bits, 57);
+            let extra = u64::from(seq.extra_lo) | u64::from(seq.extra_hi) << 32;
+            for pending in 0..8 {
+                let mut buf = [0u8; 24];
+                let mut sink = Sink::new(&mut buf);
+                sink.add(0x55 & ((1 << pending) - 1), pending);
+                seq.write::<false>(0b101, 3, &mut sink);
+                let n = sink.finish(false).unwrap();
+                let mut word = [0u8; 16];
+                word[..n].copy_from_slice(&buf[..n]);
+                let got = u128::from_le_bytes(word) >> pending;
+                assert_eq!(got & 7, 0b101, "pending {pending}");
+                assert_eq!((got >> 3) as u64 & ((1 << bits) - 1), extra, "{pending}");
+            }
+        }
     }
 }
