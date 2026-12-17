@@ -14,7 +14,7 @@ On whole files, `Fast` and `Better` encode faster with slightly higher compressi
 | Retained decoder state (whole files) | 17.5 KiB (`FastDecode`), 29.5–145.6 KiB (`Fast`) | 93.75 KiB (both) |
 | Decode speed (AVX2, MB/s, whole files) | 3563 (`FastDecode`), 2072 (`Fast`) | 3231 (`FastDecode`), 1929 (`Fast`) |
 | Encode speed (AVX2, MB/s, 1 MiB frames) | 607 (`Fast`, ratio 2.891) | 604 (level 1, ratio 2.881) |
-| Output stability | Byte-identical across CPUs and 0.10.x releases | No byte-stability guarantee across releases |
+| Output stability | Byte-identical across CPUs and 0.11.x releases | No byte-stability guarantee across releases |
 
 See [Performance](#performance) for benchmark details. Results depend on the data and host.
 
@@ -56,7 +56,7 @@ write the last block and recover the destination and encoder.
 
 ## `no_std`
 
-Use `zstd-codec = { version = "0.10", default-features = false }` for slice encoding
+Use `zstd-codec = { version = "0.11", default-features = false }` for slice encoding
 and decoding, frame inspection, dictionaries and training with `alloc`. The default
 `std` feature enables `Reader`, `Writer`, `Encoder::compress_parallel`, conversions to
 `std::io::Error` and runtime CPU detection. The `zstd-codec-cpu` companion requires `std`.
@@ -117,7 +117,7 @@ The frame guarantee includes inputs with no pledged size. Reusing an encoder
 or changing pointer width or byte order preserves the frame bytes.
 Training with the same samples in the same order and the same size limit also
 produces identical dictionary bytes. Changes to either byte sequence are
-breaking and require a bump to 0.11 during the 0.10 series, or a new major
+breaking and require a bump to 0.12 during the 0.11 series, or a new major
 version after 1.0.
 
 ## Decoding and memory
