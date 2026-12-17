@@ -106,6 +106,7 @@ use std::io::{self, Read};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
+pub mod dissect;
 mod encode;
 #[cfg(feature = "std")]
 pub use encode::Writer;

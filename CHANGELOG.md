@@ -6,6 +6,12 @@ share one version.
 
 ## [Unreleased]
 
+### Added
+
+- `dissect::Frame::dissect` extracts a frame's structure.
+  `Frame::rebuild` reproduces supported frames byte for byte from that structure
+  and the decoded content.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added

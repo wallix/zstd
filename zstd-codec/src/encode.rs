@@ -205,7 +205,7 @@ fn common(buf: &[u8], a: usize, b: usize) -> usize {
 
 /// Packs bits from the low end into a slice. A stream that does not fit is dropped and
 /// reported when it is finished.
-struct Sink<'a> {
+pub(crate) struct Sink<'a> {
     /// What is not written yet.
     rest: &'a mut [u8],
     len: usize,
@@ -215,7 +215,7 @@ struct Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
         Sink {
             len: buf.len(),
             rest: buf,
@@ -227,7 +227,7 @@ impl<'a> Sink<'a> {
 
     /// Adds the `n` bits of `v`. At most 63 bits may be pending, 7 after a flush.
     #[inline(always)]
-    fn add(&mut self, v: u64, n: u32) {
+    pub(crate) fn add(&mut self, v: u64, n: u32) {
         debug_assert!(self.bits + n < 64 && v >> n == 0);
         self.acc |= v << (self.bits & 63);
         self.bits += n;
@@ -235,7 +235,7 @@ impl<'a> Sink<'a> {
 
     /// Writes the whole bytes pending.
     #[inline(always)]
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         let rest = core::mem::take(&mut self.rest);
         match rest.first_chunk_mut::<8>() {
             Some(d) => {
@@ -255,7 +255,7 @@ impl<'a> Sink<'a> {
 
     /// Ends the stream, with the bit that marks the end of one read backward if `mark`.
     /// Returns its length in bytes.
-    fn finish(mut self, mark: bool) -> Option<usize> {
+    pub(crate) fn finish(mut self, mark: bool) -> Option<usize> {
         self.flush();
         if mark {
             self.add(1, 1);
@@ -353,7 +353,7 @@ const LOW: [u32; 16] = {
 
 /// An encoding table: for a state and a symbol, the bits to write and the state after.
 #[derive(Clone)]
-struct FseEnc {
+pub(crate) struct FseEnc {
     log: u32,
     sym: [SymEnc; 64],
     /// States, table size included, by symbol then rank.
@@ -363,7 +363,7 @@ struct FseEnc {
 }
 
 impl FseEnc {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         FseEnc {
             log: 0,
             sym: [SymEnc {
@@ -378,7 +378,7 @@ impl FseEnc {
 
     /// Builds the table of `counts`, which sum to `1 << log` with -1 counting as one,
     /// laid out as the decoder lays out its own.
-    fn build(&mut self, counts: &[i16], log: u32) {
+    pub(crate) fn build(&mut self, counts: &[i16], log: u32) {
         let size = 1usize << log;
         self.log = log;
         let mut cells = [0u8; 512];
@@ -460,7 +460,7 @@ impl FseEnc {
     }
 
     /// The table of the lone symbol `s`, whose states take no bits.
-    fn single(&mut self, s: usize) {
+    pub(crate) fn single(&mut self, s: usize) {
         self.log = 0;
         self.sym[s] = SymEnc {
             delta: u32::MAX,
@@ -471,14 +471,14 @@ impl FseEnc {
     }
 
     #[inline(always)]
-    fn start(&self, s: usize) -> u32 {
+    pub(crate) fn start(&self, s: usize) -> u32 {
         u32::from(self.sym[s].first)
     }
 
     /// Moves `st` to the state of `s` that leads back to it. Returns the bits to write
     /// and their count.
     #[inline(always)]
-    fn step(&self, st: &mut u32, s: usize) -> (u64, u32) {
+    pub(crate) fn step(&self, st: &mut u32, s: usize) -> (u64, u32) {
         self.step_bits::<false>(st, s)
     }
 
@@ -499,7 +499,7 @@ impl FseEnc {
 
     /// Writes the state a decoder starts from.
     #[inline(always)]
-    fn end(&self, st: u32, sink: &mut Sink) {
+    pub(crate) fn end(&self, st: u32, sink: &mut Sink) {
         sink.add(u64::from(st) - (1 << self.log), self.log);
     }
 
@@ -922,7 +922,7 @@ fn huf_codes(len: &[u8; 256], tab: &mut [u32; 256]) -> ([u8; 256], usize) {
 }
 
 /// Writes one stream of `src`, last byte first. Returns its length.
-fn huf_stream(tab: &[u32; 256], src: &[u8], out: &mut [u8]) -> Option<usize> {
+pub(crate) fn huf_stream(tab: &[u32; 256], src: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut sink = Sink::new(out);
     let (head, chunks) = src.as_rchunks::<5>();
     for c in chunks.iter().rev() {
@@ -942,7 +942,7 @@ fn huf_stream(tab: &[u32; 256], src: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Writes the four streams of `src` one after the other, a quarter of `out` being enough
 /// for each, and their lengths. `None` if one does not fit.
 #[inline(always)]
-fn huf_streams(tab: &[u32; 256], src: &[u8], out: &mut [u8]) -> Option<[usize; 4]> {
+pub(crate) fn huf_streams(tab: &[u32; 256], src: &[u8], out: &mut [u8]) -> Option<[usize; 4]> {
     let quarter = src.len().div_ceil(4);
     let room = out.len() / 4;
     let (s0, r) = src.split_at_checked(quarter)?;

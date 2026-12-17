@@ -132,6 +132,18 @@ dictionary ID and checksum flag.
 grows its history as bytes are decoded. Use `Reader::into_state` and `Reader::with_state`
 to reuse streaming buffers, and `State::trim` or `Encoder::trim` to release them.
 
+## Rebuilding a frame
+
+Store each frame's structure separately to deduplicate decoded content across frames.
+
+`zstd_codec::dissect::Frame::dissect(src)` returns `(frame, len)` for the frame
+at the start of `src`. It rejects frames with a dictionary ID field and skips the checksum
+without verifying it. `frame.content_len()` gives the decoded length in bytes.
+
+Decode `&src[..len]` separately. With those bytes, `frame.rebuild(content, &mut out)`
+appends supported frames byte for byte. For sequences, reconstruction uses the
+same initial FSE states as `zstd-codec` and libzstd.
+
 ## Dictionaries
 
 Use a formatted Zstandard dictionary or raw content shared by the encoder and

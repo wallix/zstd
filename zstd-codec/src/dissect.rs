@@ -1,0 +1,815 @@
+//! [`Frame::dissect`] records block boundaries, literals and sequences section headers,
+//! and sequences. [`Frame::rebuild`] uses the saved tables and decoded content to
+//! regenerate the Huffman and FSE bitstreams, block sizes and optional checksum.
+//!
+//! For fixed content, tables and sequences, byte-for-byte reconstruction depends on
+//! the initial FSE states. Like libzstd, this crate starts each sequence stream in
+//! the first state for its last symbol. That state has the widest transition for
+//! the symbol. Initialization writes no transition bits.
+
+use alloc::vec::Vec;
+
+use crate::encode::{FseEnc, Sink, huf_stream, huf_streams};
+use crate::{
+    DEFAULT_LOG, Error, LIMITS, LL_BASE, LL_BITS, LL_DEFAULT, MAGIC, ML_BASE, ML_BITS, ML_DEFAULT,
+    OF_DEFAULT, header_len, xxh64,
+};
+
+/// A run of literals from the decoded content followed by a match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sequence {
+    /// Number of literal bytes before the match.
+    pub lit: u32,
+    /// Values 1, 2 and 3 select the first, second and third repeat offsets. When `lit`
+    /// is zero, they select the second, the third and the first minus one, respectively.
+    /// Larger values encode the match distance plus 3.
+    pub off: u32,
+    /// Match length in bytes, at least 3.
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// Number of bytes stored verbatim.
+    Raw(u32),
+    /// Repeated byte and run length in bytes.
+    Rle(u8, u32),
+    Compressed {
+        /// Literals section header and any Huffman tree description or RLE byte.
+        literals: Vec<u8>,
+        /// Sequences section header, including the count, modes and table descriptions.
+        tables: Vec<u8>,
+        sequences: Vec<Sequence>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The magic number and frame header.
+    pub header: Vec<u8>,
+    pub blocks: Vec<Block>,
+    /// Whether the content checksum follows the last block.
+    pub checksum: bool,
+}
+
+impl Block {
+    /// Decoded block length in bytes.
+    pub fn content_len(&self) -> Result<usize, Error> {
+        Ok(match self {
+            Block::Raw(len) | Block::Rle(_, len) => *len as usize,
+            Block::Compressed {
+                literals,
+                sequences,
+                ..
+            } => {
+                lits_header(literals)?.regen
+                    + sequences.iter().map(|s| s.len as usize).sum::<usize>()
+            }
+        })
+    }
+}
+
+const RAW: u8 = 0;
+const RLE: u8 = 1;
+const COMPRESSED: u8 = 2;
+const TREELESS: u8 = 3;
+
+const PREDEFINED: u8 = 0;
+const SINGLE: u8 = 1;
+const DESCRIBED: u8 = 2;
+const REPEAT: u8 = 3;
+
+/// Reads bits backward from the end marker.
+struct Back<'a> {
+    s: &'a [u8],
+    /// Bits remaining below the marker. Negative after a read past the start.
+    pos: i64,
+}
+
+impl<'a> Back<'a> {
+    fn new(s: &'a [u8]) -> Result<Self, Error> {
+        let last = *s.last().ok_or(Error::Corrupt)?;
+        if last == 0 {
+            return Err(Error::Corrupt);
+        }
+        let pos = 8 * (s.len() as i64 - 1) + i64::from(7 - last.leading_zeros());
+        Ok(Back { s, pos })
+    }
+
+    /// The next `n` bits, at most 32. Bits before the start read as zeros.
+    fn read(&mut self, n: u32) -> u32 {
+        let lo = self.pos - i64::from(n);
+        let mut v = 0u32;
+        for i in (lo.max(0)..self.pos).rev() {
+            let bit = self
+                .s
+                .get((i >> 3) as usize)
+                .map_or(0, |b| (b >> (i & 7)) & 1);
+            v |= u32::from(bit) << (i - lo);
+        }
+        self.pos = lo;
+        v
+    }
+}
+
+/// Reads bits forward, low bit first.
+struct Fwd<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+
+impl Fwd<'_> {
+    fn peek(&self, n: u32) -> u32 {
+        let mut v = 0u32;
+        for i in 0..n as usize {
+            let at = self.pos + i;
+            let bit = self.s.get(at >> 3).map_or(0, |b| (b >> (at & 7)) & 1);
+            v |= u32::from(bit) << i;
+        }
+        v
+    }
+
+    fn skip(&mut self, n: u32) -> Result<(), Error> {
+        self.pos += n as usize;
+        if self.pos > 8 * self.s.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, n: u32) -> Result<u32, Error> {
+        let v = self.peek(n);
+        self.skip(n)?;
+        Ok(v)
+    }
+}
+
+fn highbit(v: u32) -> u32 {
+    31 - (v | 1).leading_zeros()
+}
+
+/// Reads normalized counts as in libzstd's `FSE_readNCount`, with at most `symbols`
+/// symbols and an accuracy log of at most `max_log`. Returns the counts, accuracy log
+/// and number of bytes consumed.
+fn read_ncount(b: &[u8], max_log: u32, symbols: usize) -> Result<(Vec<i16>, u32, usize), Error> {
+    let mut r = Fwd { s: b, pos: 0 };
+    let log = r.read(4)? + 5;
+    if log > max_log {
+        return Err(Error::Corrupt);
+    }
+    let mut counts = alloc::vec![0i16; symbols];
+    let mut remaining = (1i32 << log) + 1;
+    let mut threshold = 1i32 << log;
+    let mut bits = log + 1;
+    let mut sym = 0usize;
+    let mut zero = false;
+    while remaining > 1 && sym < symbols {
+        if zero {
+            loop {
+                let f = r.read(2)? as usize;
+                sym += f;
+                if f != 3 {
+                    break;
+                }
+            }
+            if sym >= symbols {
+                return Err(Error::Corrupt);
+            }
+        }
+        let max = (2 * threshold - 1) - remaining;
+        let low = r.peek(bits - 1) as i32;
+        let mut count = if low < max {
+            r.skip(bits - 1)?;
+            low
+        } else {
+            let v = r.peek(bits) as i32;
+            r.skip(bits)?;
+            if v >= threshold { v - max } else { v }
+        };
+        count -= 1;
+        remaining -= count.abs();
+        *counts.get_mut(sym).ok_or(Error::Corrupt)? = count as i16;
+        sym += 1;
+        zero = count == 0;
+        while remaining < threshold && bits > 1 {
+            bits -= 1;
+            threshold >>= 1;
+        }
+    }
+    if remaining != 1 {
+        return Err(Error::Corrupt);
+    }
+    Ok((counts, log, r.pos.div_ceil(8)))
+}
+
+/// Each FSE state maps to a symbol, a bit count and a base for the next state.
+#[derive(Clone)]
+struct Dec {
+    log: u32,
+    cells: Vec<(u8, u8, u16)>,
+}
+
+impl Dec {
+    fn build(counts: &[i16], log: u32) -> Result<Self, Error> {
+        let size = 1usize << log;
+        let mut sym = alloc::vec![0u8; size];
+        let mut next = alloc::vec![0u32; counts.len()];
+        let mut high = size;
+        for (s, &c) in counts.iter().enumerate() {
+            if c == -1 {
+                high = high.checked_sub(1).ok_or(Error::Corrupt)?;
+                sym[high] = s as u8;
+                next[s] = 1;
+            } else {
+                next[s] = u32::try_from(c).map_err(|_| Error::Corrupt)?;
+            }
+        }
+        let step = (size >> 1) + (size >> 3) + 3;
+        let mut pos = 0usize;
+        for (s, &c) in counts.iter().enumerate() {
+            for _ in 0..c.max(0) {
+                sym[pos] = s as u8;
+                loop {
+                    pos = (pos + step) & (size - 1);
+                    if pos < high {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut cells = Vec::with_capacity(size);
+        for &s in &sym {
+            let n = next.get_mut(usize::from(s)).ok_or(Error::Corrupt)?;
+            let nb = log - highbit(*n);
+            let base = (*n << nb).wrapping_sub(size as u32);
+            *n += 1;
+            cells.push((s, nb as u8, base as u16));
+        }
+        Ok(Dec { log, cells })
+    }
+
+    fn single(s: u8) -> Self {
+        Dec {
+            log: 0,
+            cells: alloc::vec![(s, 0, 0)],
+        }
+    }
+
+    fn sym(&self, st: u32) -> Result<u8, Error> {
+        self.cells
+            .get(st as usize)
+            .map(|c| c.0)
+            .ok_or(Error::Corrupt)
+    }
+
+    fn update(&self, st: &mut u32, r: &mut Back) -> Result<(), Error> {
+        let &(_, nb, base) = self.cells.get(*st as usize).ok_or(Error::Corrupt)?;
+        *st = u32::from(base) + r.read(u32::from(nb));
+        Ok(())
+    }
+}
+
+/// A literals section header.
+struct Lits {
+    kind: u8,
+    streams: usize,
+    regen: usize,
+    /// Compressed size in bytes, including any tree description.
+    comp: usize,
+    /// Header length in bytes, excluding the tree description.
+    len: usize,
+}
+
+fn lits_header(b: &[u8]) -> Result<Lits, Error> {
+    let byte = |i: usize| b.get(i).map(|&v| v as usize).ok_or(Error::Corrupt);
+    let b0 = byte(0)?;
+    let kind = (b0 & 3) as u8;
+    let format = b0 >> 2 & 3;
+    if kind == RAW || kind == RLE {
+        let (len, regen) = match format {
+            0 | 2 => (1, b0 >> 3),
+            1 => (2, b0 >> 4 | byte(1)? << 4),
+            _ => (3, b0 >> 4 | byte(1)? << 4 | byte(2)? << 12),
+        };
+        let comp = if kind == RAW { regen } else { 1 };
+        return Ok(Lits {
+            kind,
+            streams: 1,
+            regen,
+            comp,
+            len,
+        });
+    }
+    let (len, bits) = match format {
+        0 | 1 => (3, 10),
+        2 => (4, 14),
+        _ => (5, 18),
+    };
+    let mut v = 0u64;
+    for i in (0..len).rev() {
+        v = v << 8 | byte(i)? as u64;
+    }
+    let mask = (1u64 << bits) - 1;
+    Ok(Lits {
+        kind,
+        streams: if format == 0 { 1 } else { 4 },
+        regen: (v >> 4 & mask) as usize,
+        comp: (v >> (4 + bits) & mask) as usize,
+        len,
+    })
+}
+
+/// Length of the Huffman tree description at the start of `b`.
+fn tree_len(b: &[u8]) -> Result<usize, Error> {
+    let h = usize::from(*b.first().ok_or(Error::Corrupt)?);
+    Ok(if h < 128 {
+        1 + h
+    } else {
+        1 + (h - 127).div_ceil(2)
+    })
+}
+
+/// Reconstructs Huffman codes as in libzstd's `HUF_readCTable`.
+/// Each entry holds the code in the low 16 bits and its length in the high 16.
+fn huf_table(desc: &[u8]) -> Result<[u32; 256], Error> {
+    let h = usize::from(*desc.first().ok_or(Error::Corrupt)?);
+    let mut w = Vec::with_capacity(256);
+    if h >= 128 {
+        for i in 0..h - 127 {
+            let b = *desc.get(1 + i / 2).ok_or(Error::Corrupt)?;
+            w.push(if i % 2 == 0 { b >> 4 } else { b & 15 });
+        }
+    } else {
+        let body = desc.get(1..1 + h).ok_or(Error::Corrupt)?;
+        let (counts, log, used) = read_ncount(body, 6, 13)?;
+        let t = Dec::build(&counts, log)?;
+        let mut r = Back::new(body.get(used..).ok_or(Error::Corrupt)?)?;
+        let mut st = [r.read(log), r.read(log)];
+        loop {
+            for i in 0..2 {
+                w.push(t.sym(st[i])?);
+                t.update(&mut st[i], &mut r)?;
+                if r.pos < 0 {
+                    w.push(t.sym(st[1 - i])?);
+                    break;
+                }
+            }
+            if r.pos < 0 {
+                break;
+            }
+            if w.len() > 255 {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    let total: u32 = w
+        .iter()
+        .filter(|&&x| x > 0)
+        .map(|&x| 1u32 << (x - 1).min(15))
+        .sum();
+    if total == 0 {
+        return Err(Error::Corrupt);
+    }
+    let log = highbit(total) + 1;
+    let rest = (1u32 << log) - total;
+    if log > 11 || !rest.is_power_of_two() || w.len() > 255 {
+        return Err(Error::Corrupt);
+    }
+    w.push((highbit(rest) + 1) as u8);
+    let mut nb = [0u32; 256];
+    let mut per_rank = [0u32; 13];
+    for (s, &x) in w.iter().enumerate() {
+        if x > 0 {
+            let n = (log + 1).checked_sub(u32::from(x)).ok_or(Error::Corrupt)?;
+            nb[s] = n;
+            per_rank[n as usize] += 1;
+        }
+    }
+    let mut val = [0u32; 13];
+    let mut min = 0u32;
+    for n in (1..=log as usize).rev() {
+        val[n] = min;
+        min = (min + per_rank[n]) >> 1;
+    }
+    let mut tab = [0u32; 256];
+    for (s, &n) in nb.iter().enumerate().take(w.len()) {
+        if n > 0 {
+            tab[s] = val[n as usize] | n << 16;
+            val[n as usize] += 1;
+        }
+    }
+    Ok(tab)
+}
+
+/// FSE table mode and parameters for one sequence field.
+enum Table {
+    Predefined,
+    Single(u8),
+    Described(Vec<i16>, u32),
+    Repeat,
+}
+
+/// Returns the sequence count, the literal length, offset and match length tables
+/// (in that order), and the header length in bytes.
+fn seq_header(b: &[u8]) -> Result<(usize, [Table; 3], usize), Error> {
+    let byte = |i: usize| b.get(i).map(|&v| v as usize).ok_or(Error::Corrupt);
+    let b0 = byte(0)?;
+    let (n, mut pos) = match b0 {
+        0..128 => (b0, 1),
+        128..255 => ((b0 - 128) << 8 | byte(1)?, 2),
+        _ => ((byte(1)? | byte(2)? << 8) + 0x7F00, 3),
+    };
+    let none = || [Table::Predefined, Table::Predefined, Table::Predefined];
+    if n == 0 {
+        return Ok((0, none(), pos));
+    }
+    let modes = byte(pos)?;
+    pos += 1;
+    if modes & 3 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let mut t = none();
+    for (f, slot) in t.iter_mut().enumerate() {
+        *slot = match (modes >> (6 - 2 * f) & 3) as u8 {
+            PREDEFINED => Table::Predefined,
+            SINGLE => {
+                pos += 1;
+                Table::Single(byte(pos - 1)? as u8)
+            }
+            DESCRIBED => {
+                let (max_log, codes) = LIMITS[f];
+                let desc = b.get(pos..).ok_or(Error::Corrupt)?;
+                let (counts, log, used) = read_ncount(desc, max_log, codes)?;
+                pos += used;
+                Table::Described(counts, log)
+            }
+            REPEAT => Table::Repeat,
+            _ => return Err(Error::Corrupt),
+        };
+    }
+    Ok((n, t, pos))
+}
+
+fn default_counts(f: usize) -> &'static [i16] {
+    match f {
+        0 => &LL_DEFAULT,
+        1 => &OF_DEFAULT,
+        _ => &ML_DEFAULT,
+    }
+}
+
+fn le24(b: &[u8]) -> Result<usize, Error> {
+    let b = b.get(..3).ok_or(Error::Corrupt)?;
+    Ok(usize::from(b[0]) | usize::from(b[1]) << 8 | usize::from(b[2]) << 16)
+}
+
+impl Frame {
+    /// Returns the structure and byte length of the frame at the start of `src`.
+    /// Rejects frames with a dictionary ID field. Does not verify the checksum.
+    pub fn dissect(src: &[u8]) -> Result<(Frame, usize), Error> {
+        let magic = src.get(..4).ok_or(Error::Corrupt)?;
+        if u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]) != MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let d = *src.get(4).ok_or(Error::Corrupt)?;
+        if d & 3 != 0 {
+            return Err(Error::Dictionary);
+        }
+        let hl = 4 + header_len(d);
+        let header = src.get(..hl).ok_or(Error::Corrupt)?.to_vec();
+        let checksum = d & 4 != 0;
+        let mut pos = hl;
+        let mut blocks = Vec::new();
+        let mut prev: [Option<Dec>; 3] = [None, None, None];
+        loop {
+            let bh = le24(src.get(pos..).ok_or(Error::Corrupt)?)?;
+            pos += 3;
+            let last = bh & 1 != 0;
+            let size = bh >> 3;
+            match (bh >> 1 & 3) as u8 {
+                0 => {
+                    src.get(pos..pos + size).ok_or(Error::Corrupt)?;
+                    blocks.push(Block::Raw(size as u32));
+                    pos += size;
+                }
+                1 => {
+                    blocks.push(Block::Rle(
+                        *src.get(pos).ok_or(Error::Corrupt)?,
+                        size as u32,
+                    ));
+                    pos += 1;
+                }
+                2 => {
+                    let body = src.get(pos..pos + size).ok_or(Error::Corrupt)?;
+                    blocks.push(compressed(body, &mut prev)?);
+                    pos += size;
+                }
+                _ => return Err(Error::Corrupt),
+            }
+            if last {
+                break;
+            }
+        }
+        if checksum {
+            src.get(pos..pos + 4).ok_or(Error::Corrupt)?;
+            pos += 4;
+        }
+        Ok((
+            Frame {
+                header,
+                blocks,
+                checksum,
+            },
+            pos,
+        ))
+    }
+
+    /// Decoded length in bytes, summed over all blocks.
+    pub fn content_len(&self) -> Result<usize, Error> {
+        self.blocks.iter().map(Block::content_len).sum()
+    }
+
+    /// Appends the rebuilt frame to `out`. Pass the original decoded bytes as `content`.
+    pub fn rebuild(&self, content: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        out.extend_from_slice(&self.header);
+        let mut huf: Option<[u32; 256]> = None;
+        let mut prev: [Option<FseEnc>; 3] = [None, None, None];
+        let mut pos = 0usize;
+        let n = self.blocks.len();
+        let mut body = Vec::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let last = u32::from(i + 1 == n);
+            let (kind, size) = match b {
+                Block::Raw(len) => {
+                    let len = *len as usize;
+                    body.clear();
+                    body.extend_from_slice(content.get(pos..pos + len).ok_or(Error::Corrupt)?);
+                    pos += len;
+                    (0, len)
+                }
+                Block::Rle(byte, len) => {
+                    let len = *len as usize;
+                    let run = content.get(pos..pos + len).ok_or(Error::Corrupt)?;
+                    if run.iter().any(|x| x != byte) {
+                        return Err(Error::Corrupt);
+                    }
+                    body.clear();
+                    body.push(*byte);
+                    pos += len;
+                    (1, len)
+                }
+                Block::Compressed {
+                    literals,
+                    tables,
+                    sequences,
+                } => {
+                    body.clear();
+                    pos = block(
+                        literals, tables, sequences, content, pos, &mut huf, &mut prev, &mut body,
+                    )?;
+                    (2, body.len())
+                }
+            };
+            let h = last | kind << 1 | (size as u32) << 3;
+            out.extend_from_slice(&h.to_le_bytes()[..3]);
+            out.extend_from_slice(&body);
+        }
+        if pos != content.len() {
+            return Err(Error::Corrupt);
+        }
+        if self.checksum {
+            out.extend_from_slice(&(xxh64(content) as u32).to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+fn compressed(body: &[u8], prev: &mut [Option<Dec>; 3]) -> Result<Block, Error> {
+    let lh = lits_header(body)?;
+    let (kept, skip) = match lh.kind {
+        RAW => (lh.len, lh.regen),
+        RLE => (lh.len + 1, 0),
+        COMPRESSED => {
+            let t = tree_len(body.get(lh.len..).ok_or(Error::Corrupt)?)?;
+            if t > lh.comp {
+                return Err(Error::Corrupt);
+            }
+            (lh.len + t, lh.comp - t)
+        }
+        TREELESS => (lh.len, lh.comp),
+        _ => return Err(Error::Corrupt),
+    };
+    let literals = body.get(..kept).ok_or(Error::Corrupt)?.to_vec();
+    let rest = body.get(kept + skip..).ok_or(Error::Corrupt)?;
+    let (n, t, hl) = seq_header(rest)?;
+    let tables = rest[..hl].to_vec();
+    let stream = &rest[hl..];
+    let mut sequences = Vec::with_capacity(n);
+    if n == 0 {
+        if !stream.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        return Ok(Block::Compressed {
+            literals,
+            tables,
+            sequences,
+        });
+    }
+    for (f, t) in t.into_iter().enumerate() {
+        prev[f] = Some(match t {
+            Table::Predefined => Dec::build(default_counts(f), DEFAULT_LOG[f])?,
+            Table::Single(s) => Dec::single(s),
+            Table::Described(c, log) => Dec::build(&c, log)?,
+            Table::Repeat => prev[f].take().ok_or(Error::Corrupt)?,
+        });
+    }
+    let [Some(llt), Some(oft), Some(mlt)] = &*prev else {
+        return Err(Error::Corrupt);
+    };
+    let mut r = Back::new(stream)?;
+    let mut ll = r.read(llt.log);
+    let mut of = r.read(oft.log);
+    let mut ml = r.read(mlt.log);
+    for i in 0..n {
+        let oc = u32::from(oft.sym(of)?);
+        let mc = usize::from(mlt.sym(ml)?);
+        let lc = usize::from(llt.sym(ll)?);
+        if oc > 31 {
+            return Err(Error::Corrupt);
+        }
+        let off = (1u32 << oc) + r.read(oc);
+        let len = ML_BASE.get(mc).ok_or(Error::Corrupt)?
+            + r.read(u32::from(*ML_BITS.get(mc).ok_or(Error::Corrupt)?));
+        let lit = LL_BASE.get(lc).ok_or(Error::Corrupt)?
+            + r.read(u32::from(*LL_BITS.get(lc).ok_or(Error::Corrupt)?));
+        sequences.push(Sequence { lit, off, len });
+        if i + 1 < n {
+            llt.update(&mut ll, &mut r)?;
+            mlt.update(&mut ml, &mut r)?;
+            oft.update(&mut of, &mut r)?;
+        }
+        if r.pos < 0 {
+            return Err(Error::Corrupt);
+        }
+    }
+    if r.pos != 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(Block::Compressed {
+        literals,
+        tables,
+        sequences,
+    })
+}
+
+/// Index of the last length code whose base is at most `v`.
+fn code(v: u32, base: &[u32]) -> usize {
+    base.partition_point(|&b| b <= v).saturating_sub(1)
+}
+
+/// Appends a compressed block body and returns the next byte offset in `content`.
+#[allow(clippy::too_many_arguments)]
+fn block(
+    literals: &[u8],
+    tables: &[u8],
+    seqs: &[Sequence],
+    content: &[u8],
+    start: usize,
+    huf: &mut Option<[u32; 256]>,
+    prev: &mut [Option<FseEnc>; 3],
+    body: &mut Vec<u8>,
+) -> Result<usize, Error> {
+    let lh = lits_header(literals)?;
+    let mut lits = Vec::with_capacity(lh.regen);
+    let mut pos = start;
+    for s in seqs {
+        let lit = s.lit as usize;
+        lits.extend_from_slice(content.get(pos..pos + lit).ok_or(Error::Corrupt)?);
+        pos += lit + s.len as usize;
+    }
+    let tail = lh.regen.checked_sub(lits.len()).ok_or(Error::Corrupt)?;
+    lits.extend_from_slice(content.get(pos..pos + tail).ok_or(Error::Corrupt)?);
+    pos += tail;
+    if pos > content.len() {
+        return Err(Error::Corrupt);
+    }
+    body.extend_from_slice(literals);
+    match lh.kind {
+        RAW => body.extend_from_slice(&lits),
+        RLE => {
+            let b = *literals.get(lh.len).ok_or(Error::Corrupt)?;
+            if lits.iter().any(|&x| x != b) {
+                return Err(Error::Corrupt);
+            }
+        }
+        _ => {
+            let mut desc = 0;
+            if lh.kind == COMPRESSED {
+                let d = literals.get(lh.len..).ok_or(Error::Corrupt)?;
+                desc = d.len();
+                *huf = Some(huf_table(d)?);
+            }
+            let tab = huf.as_ref().ok_or(Error::Corrupt)?;
+            let mut buf = alloc::vec![0u8; 4 * (lits.len().div_ceil(4) * 11 / 8 + 16)];
+            let streams = if lh.streams == 1 {
+                let n = huf_stream(tab, &lits, &mut buf).ok_or(Error::Corrupt)?;
+                body.extend_from_slice(&buf[..n]);
+                n
+            } else {
+                let lens = huf_streams(tab, &lits, &mut buf).ok_or(Error::Corrupt)?;
+                for l in &lens[..3] {
+                    body.extend_from_slice(
+                        &u16::try_from(*l).map_err(|_| Error::Corrupt)?.to_le_bytes(),
+                    );
+                }
+                let n: usize = lens.iter().sum();
+                body.extend_from_slice(&buf[..n]);
+                n + 6
+            };
+            if desc + streams != lh.comp {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    let (n, t, hl) = seq_header(tables)?;
+    if hl != tables.len() || n != seqs.len() {
+        return Err(Error::Corrupt);
+    }
+    body.extend_from_slice(tables);
+    if n == 0 {
+        return Ok(pos);
+    }
+    for (f, t) in t.into_iter().enumerate() {
+        let mut e = FseEnc::new();
+        match t {
+            Table::Predefined => e.build(default_counts(f), DEFAULT_LOG[f]),
+            Table::Single(s) => e.single(usize::from(s)),
+            Table::Described(c, log) => e.build(&c, log),
+            Table::Repeat => e = prev[f].take().ok_or(Error::Corrupt)?,
+        }
+        prev[f] = Some(e);
+    }
+    let [Some(llt), Some(oft), Some(mlt)] = &*prev else {
+        return Err(Error::Corrupt);
+    };
+    let mut codes = Vec::with_capacity(n);
+    for s in seqs {
+        if s.len < 3 || s.off == 0 {
+            return Err(Error::Corrupt);
+        }
+        codes.push([
+            code(s.lit, &LL_BASE),
+            highbit(s.off) as usize,
+            code(s.len, &ML_BASE),
+        ]);
+    }
+    let mut buf = alloc::vec![0u8; n * 16 + 16];
+    let mut sink = Sink::new(&mut buf);
+    let extra = |sink: &mut Sink, s: &Sequence, c: &[usize; 3]| {
+        let lb = u32::from(LL_BITS[c[0]]);
+        let mb = u32::from(ML_BITS[c[2]]);
+        sink.add(u64::from(s.lit - LL_BASE[c[0]]), lb);
+        sink.add(u64::from(s.len - ML_BASE[c[2]]), mb);
+        sink.flush();
+        let ob = c[1] as u32;
+        let ov = u64::from(s.off) ^ (1 << ob);
+        let lo = ob.min(24);
+        sink.add(ov & ((1 << lo) - 1), lo);
+        sink.flush();
+        sink.add(ov >> lo, ob - lo);
+        sink.flush();
+    };
+    let (Some(ls), Some(lc)) = (seqs.last(), codes.last()) else {
+        return Err(Error::Corrupt);
+    };
+    let (mut ll, mut of, mut ml) = (llt.start(lc[0]), oft.start(lc[1]), mlt.start(lc[2]));
+    extra(&mut sink, ls, lc);
+    for (s, c) in seqs.iter().zip(&codes).rev().skip(1) {
+        let (ob, on) = oft.step(&mut of, c[1]);
+        let (mb, mn) = mlt.step(&mut ml, c[2]);
+        let (lb, ln) = llt.step(&mut ll, c[0]);
+        sink.add(ob | mb << on | lb << (on + mn), on + mn + ln);
+        sink.flush();
+        extra(&mut sink, s, c);
+    }
+    mlt.end(ml, &mut sink);
+    oft.end(of, &mut sink);
+    llt.end(ll, &mut sink);
+    let len = sink.finish(true).ok_or(Error::Corrupt)?;
+    body.extend_from_slice(&buf[..len]);
+    Ok(pos)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A count from 0x7F00 on takes three bytes: 0xFF, then the count less 0x7F00.
+    #[test]
+    fn three_byte_sequence_counts_add_their_base() {
+        let (n, _, len) = seq_header(&[0xFF, 0x00, 0x01, 0x00]).unwrap();
+        assert_eq!((n, len), (0x8000, 4));
+    }
+}
