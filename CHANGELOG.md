@@ -6,6 +6,16 @@ share one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Frame::rebuild` returns `Error::Corrupt` if an FSE table lacks a sequence code.
+  With overflow checks enabled, this could cause a panic in 0.11.2.
+- `Frame::dissect_parallel` and `Frame::rebuild_parallel` process a batch once the
+  table count reaches or exceeds 32,768. Many small blocks with their own tables
+  could exhaust memory in 0.11.2.
+- `Frame::content_len` returns `Error::Corrupt` instead of overflowing when block
+  lengths sum past `usize::MAX`.
+
 ## [0.11.2] - 2026-12-18
 
 ### Added

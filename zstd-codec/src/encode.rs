@@ -459,6 +459,17 @@ impl FseEnc {
         }
     }
 
+    /// Returns whether the table encodes `s`. Call [`FseEnc::build`] or
+    /// [`FseEnc::single`] on a fresh [`FseEnc::new`] table. [`FseEnc::single`]
+    /// leaves other symbols' entries intact.
+    pub(crate) fn has(&self, s: usize) -> bool {
+        if self.log == 0 {
+            self.sym.get(s).is_some_and(|e| e.delta == u32::MAX)
+        } else {
+            self.cost.get(s).is_some_and(|&c| c != MISSING)
+        }
+    }
+
     /// The table of the lone symbol `s`, whose states take no bits.
     pub(crate) fn single(&mut self, s: usize) {
         self.log = 0;

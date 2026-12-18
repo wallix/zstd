@@ -550,6 +550,9 @@ impl Frame {
                     }
                     blocks.push(b);
                     pos += size;
+                    if tables.all.len() >= TABLES {
+                        decode(&mut streams, &mut tables, &mut blocks, threads)?;
+                    }
                 }
                 _ => return Err(Error::Corrupt),
             }
@@ -561,19 +564,7 @@ impl Frame {
             src.get(pos..pos + 4).ok_or(Error::Corrupt)?;
             pos += 4;
         }
-        let decs = &tables.all;
-        let decoded = map(&streams, threads, &|&(_, stream, n, t)| {
-            let [ll, of, ml] = t.map(|i| decs.get(i));
-            let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
-                return Err(Error::Corrupt);
-            };
-            sequences(stream, n, ll, of, ml)
-        });
-        for (&(i, ..), seqs) in streams.iter().zip(decoded) {
-            if let Some(Block::Compressed { sequences, .. }) = blocks.get_mut(i) {
-                *sequences = seqs?;
-            }
-        }
+        decode(&mut streams, &mut tables, &mut blocks, threads)?;
         Ok((
             Frame {
                 header,
@@ -586,7 +577,9 @@ impl Frame {
 
     /// Decoded length in bytes, summed over all blocks.
     pub fn content_len(&self) -> Result<usize, Error> {
-        self.blocks.iter().map(Block::content_len).sum()
+        self.blocks.iter().try_fold(0usize, |n, b| {
+            n.checked_add(b.content_len()?).ok_or(Error::Corrupt)
+        })
     }
 
     /// Appends the rebuilt frame to `out`. Pass the original decoded bytes as `content`.
@@ -612,15 +605,60 @@ impl Frame {
         self.rebuild_on(content, out, threads)
     }
 
+    /// Leaves `out` as it was on error.
     fn rebuild_on(&self, content: &[u8], out: &mut Vec<u8>, threads: usize) -> Result<(), Error> {
-        // Blocks can reuse earlier Huffman and FSE tables. One pass in frame order
-        // resolves those tables so workers can encode blocks independently.
+        if self.content_len()? != content.len() {
+            return Err(Error::Corrupt);
+        }
+        let start = out.len();
+        let r = self.rebuild_into(content, out, threads);
+        if r.is_err() {
+            out.truncate(start);
+        }
+        r
+    }
+
+    fn rebuild_into(&self, content: &[u8], out: &mut Vec<u8>, threads: usize) -> Result<(), Error> {
+        let checksum = || self.checksum.then(|| xxh64(content) as u32);
+        // With at least three threads, one can hash while the others encode blocks.
+        #[cfg(feature = "std")]
+        let sum = if threads > 2 && self.checksum {
+            std::thread::scope(|scope| {
+                match std::thread::Builder::new().spawn_scoped(scope, checksum) {
+                    Ok(sum) => {
+                        let blocks = self.blocks_into(content, out, threads - 1);
+                        let sum = sum.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                        blocks.map(|()| sum)
+                    }
+                    Err(_) => self.blocks_into(content, out, threads).map(|()| checksum()),
+                }
+            })?
+        } else {
+            self.blocks_into(content, out, threads)?;
+            checksum()
+        };
+        #[cfg(not(feature = "std"))]
+        let sum = {
+            self.blocks_into(content, out, threads)?;
+            checksum()
+        };
+        if let Some(sum) = sum {
+            out.extend_from_slice(&sum.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Appends the header and blocks. Blocks can reuse earlier Huffman and FSE tables,
+    /// so each batch resolves tables in frame order before workers encode blocks
+    /// independently. The next batch inherits the current and predefined tables.
+    fn blocks_into(&self, content: &[u8], out: &mut Vec<u8>, threads: usize) -> Result<(), Error> {
+        out.extend_from_slice(&self.header);
         let mut hufs: Vec<[u32; 256]> = Vec::new();
         let mut encs = Encs::default();
-        let mut huf = None;
-        let mut jobs = Vec::with_capacity(self.blocks.len());
+        let mut jobs = Vec::new();
         let mut pos = 0usize;
-        for b in &self.blocks {
+        let n = self.blocks.len();
+        for (i, b) in self.blocks.iter().enumerate() {
             let mut fse = None;
             if let Block::Compressed {
                 literals,
@@ -631,7 +669,6 @@ impl Frame {
                 let lh = lits_header(literals)?;
                 if lh.kind == COMPRESSED {
                     hufs.push(huf_table(literals.get(lh.len..).ok_or(Error::Corrupt)?)?);
-                    huf = Some(hufs.len() - 1);
                 }
                 let (n, t, hl) = seq_header(tables)?;
                 if hl != tables.len() || n != sequences.len() {
@@ -641,67 +678,85 @@ impl Frame {
                     fse = Some(encs.update(t)?);
                 }
             }
-            jobs.push((b, pos, huf, fse));
+            jobs.push((b, pos, hufs.len().checked_sub(1), fse));
             pos = pos.checked_add(b.content_len()?).ok_or(Error::Corrupt)?;
+            if pos > content.len() {
+                return Err(Error::Corrupt);
+            }
+            if i + 1 == n || hufs.len() + encs.all.len() >= TABLES {
+                let all = &encs.all;
+                let bodies = map(&jobs, threads, &|&(b, start, huf, fse)| {
+                    let huf = huf.and_then(|i| hufs.get(i));
+                    let fse = match fse {
+                        Some(t) => {
+                            let [ll, of, ml] = t.map(|i| all.get(i));
+                            let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
+                                return Err(Error::Corrupt);
+                            };
+                            Some([ll, of, ml])
+                        }
+                        None => None,
+                    };
+                    encode(b, content, start, huf, fse)
+                });
+                let mut size = 4;
+                for (_, _, body) in bodies.iter().flatten() {
+                    size += 3 + body.len();
+                }
+                out.reserve(size);
+                let first = i + 1 - jobs.len();
+                for (k, body) in bodies.into_iter().enumerate() {
+                    let (kind, size, body) = body?;
+                    let last = u32::from(first + k + 1 == n);
+                    let h = last | kind << 1 | (size as u32) << 3;
+                    out.extend_from_slice(&h.to_le_bytes()[..3]);
+                    out.extend_from_slice(&body);
+                }
+                jobs.clear();
+                if hufs.len() > 1 {
+                    hufs.drain(..hufs.len() - 1);
+                }
+                encs.keep_current();
+            }
         }
         if pos != content.len() {
             return Err(Error::Corrupt);
         }
-        let encs = &encs.all;
-        let encode_all = |threads| {
-            map(&jobs, threads, &|&(b, start, huf, fse)| {
-                let huf = huf.and_then(|i| hufs.get(i));
-                let fse = match fse {
-                    Some(t) => {
-                        let [ll, of, ml] = t.map(|i| encs.get(i));
-                        let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
-                            return Err(Error::Corrupt);
-                        };
-                        Some([ll, of, ml])
-                    }
-                    None => None,
-                };
-                encode(b, content, start, huf, fse)
-            })
-        };
-        let checksum = || self.checksum.then(|| xxh64(content) as u32);
-        // One of the threads hashes the content while the others encode the blocks.
-        #[cfg(feature = "std")]
-        let (bodies, sum) = if threads > 2 && self.checksum {
-            std::thread::scope(|scope| {
-                match std::thread::Builder::new().spawn_scoped(scope, checksum) {
-                    Ok(sum) => {
-                        let bodies = encode_all(threads - 1);
-                        let sum = sum.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-                        (bodies, sum)
-                    }
-                    Err(_) => (encode_all(threads), checksum()),
-                }
-            })
-        } else {
-            (encode_all(threads), checksum())
-        };
-        #[cfg(not(feature = "std"))]
-        let (bodies, sum) = (encode_all(threads), checksum());
-        let mut size = self.header.len() + 4;
-        for (_, _, body) in bodies.iter().flatten() {
-            size += 3 + body.len();
-        }
-        out.reserve(size);
-        out.extend_from_slice(&self.header);
-        let n = bodies.len();
-        for (i, body) in bodies.into_iter().enumerate() {
-            let (kind, size, body) = body?;
-            let last = u32::from(i + 1 == n);
-            let h = last | kind << 1 | (size as u32) << 3;
-            out.extend_from_slice(&h.to_le_bytes()[..3]);
-            out.extend_from_slice(&body);
-        }
-        if let Some(sum) = sum {
-            out.extend_from_slice(&sum.to_le_bytes());
-        }
         Ok(())
     }
+}
+
+/// A block ends the batch when the table count reaches or exceeds this threshold.
+/// Table data alone can take roughly 60 MiB, depending on the representation and
+/// excluding spare vector capacity. At three new tables per 128 KiB block, the
+/// first batch spans over 1 GiB of decoded content.
+const TABLES: usize = 1 << 15;
+
+/// Decodes each stream into its block, clears `streams` and retains current and
+/// predefined tables.
+#[allow(clippy::type_complexity)]
+fn decode(
+    streams: &mut Vec<(usize, &[u8], usize, [usize; 3])>,
+    tables: &mut Decs,
+    blocks: &mut [Block],
+    threads: usize,
+) -> Result<(), Error> {
+    let decs = &tables.all;
+    let decoded = map(streams, threads, &|&(_, stream, n, t)| {
+        let [ll, of, ml] = t.map(|i| decs.get(i));
+        let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
+            return Err(Error::Corrupt);
+        };
+        sequences(stream, n, ll, of, ml)
+    });
+    for (&(i, ..), seqs) in streams.iter().zip(decoded) {
+        if let Some(Block::Compressed { sequences, .. }) = blocks.get_mut(i) {
+            *sequences = seqs?;
+        }
+    }
+    streams.clear();
+    tables.keep_current();
+    Ok(())
 }
 
 /// Returns the results of `f` in input order. With `std`, up to `threads` workers
@@ -743,6 +798,25 @@ struct Decs {
 }
 
 impl Decs {
+    /// Keeps one copy of each current or predefined table and remaps its indices.
+    fn keep_current(&mut self) {
+        let old = core::mem::take(&mut self.all);
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        for slot in self.now.iter_mut().chain(&mut self.predefined).flatten() {
+            *slot = match moved.iter().find(|&&(from, _)| from == *slot) {
+                Some(&(_, to)) => to,
+                None => {
+                    let to = self.all.len();
+                    if let Some(t) = old.get(*slot) {
+                        self.all.push(t.clone());
+                    }
+                    moved.push((*slot, to));
+                    to
+                }
+            };
+        }
+    }
+
     /// Resolves the block's table modes to indices in LL, OF, ML order.
     fn update(&mut self, t: [Table; 3]) -> Result<[usize; 3], Error> {
         for (f, t) in t.into_iter().enumerate() {
@@ -784,6 +858,25 @@ struct Encs {
 }
 
 impl Encs {
+    /// Keeps one copy of each current or predefined table and remaps its indices.
+    fn keep_current(&mut self) {
+        let old = core::mem::take(&mut self.all);
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        for slot in self.now.iter_mut().chain(&mut self.predefined).flatten() {
+            *slot = match moved.iter().find(|&&(from, _)| from == *slot) {
+                Some(&(_, to)) => to,
+                None => {
+                    let to = self.all.len();
+                    if let Some(t) = old.get(*slot) {
+                        self.all.push(t.clone());
+                    }
+                    moved.push((*slot, to));
+                    to
+                }
+            };
+        }
+    }
+
     /// Resolves the block's table modes to indices in LL, OF, ML order.
     fn update(&mut self, t: [Table; 3]) -> Result<[usize; 3], Error> {
         for (f, t) in t.into_iter().enumerate() {
@@ -1015,11 +1108,16 @@ fn block(
         if s.len < 3 || s.off == 0 {
             return Err(Error::Corrupt);
         }
-        codes.push([
+        let c = [
             code(s.lit, &LL_BASE),
             highbit(s.off) as usize,
             code(s.len, &ML_BASE),
-        ]);
+        ];
+        // No FSE state encodes a missing code.
+        if !(llt.has(c[0]) && oft.has(c[1]) && mlt.has(c[2])) {
+            return Err(Error::Corrupt);
+        }
+        codes.push(c);
     }
     let mut buf = alloc::vec![0u8; n * 16 + 16];
     let mut sink = Sink::new(&mut buf);
@@ -1079,6 +1177,27 @@ mod tests {
         assert!(f.rebuild(&[], &mut Vec::new()).is_err());
         assert!(seq_header(&[1, 0x40, 64]).is_err());
         assert!(seq_header(&[1, 0x40, 31]).is_ok());
+    }
+
+    /// Rebuilding rejects a sequence if any FSE table lacks its code.
+    #[test]
+    fn codes_absent_from_the_table_are_corrupt() {
+        let f = Frame {
+            header: Vec::new(),
+            blocks: alloc::vec![Block::Compressed {
+                // Four raw literals and one sequence with three RLE tables.
+                // The literal length table admits only code 1, but `lit` needs code 0.
+                literals: alloc::vec![0x20],
+                tables: alloc::vec![1, 0x54, 1, 0, 0],
+                sequences: alloc::vec![Sequence {
+                    lit: 0,
+                    off: 1,
+                    len: 3
+                }],
+            }],
+            checksum: false,
+        };
+        assert_eq!(f.rebuild(b"aaaaaaa", &mut Vec::new()), Err(Error::Corrupt));
     }
 
     /// A count from 0x7F00 on takes three bytes: 0xFF, then the count less 0x7F00.

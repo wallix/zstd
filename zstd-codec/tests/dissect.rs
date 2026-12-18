@@ -112,3 +112,29 @@ fn named_frames_are_rebuilt() {
         eprintln!("{path}: {} B, rebuilt in {:?}", frame.len(), t.elapsed());
     }
 }
+
+/// A failed rebuild leaves the output as it was.
+#[test]
+fn failed_rebuilds_append_nothing() {
+    let bytes = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 9, 0, 0, b'a'];
+    let (f, _) = Frame::dissect(&bytes).unwrap();
+    let mut out = vec![42];
+    assert!(f.rebuild(b"ab", &mut out).is_err());
+    assert!(f.rebuild(b"", &mut out).is_err());
+    assert_eq!(out, [42]);
+}
+
+/// Each one-sequence block defines three RLE tables. Dissection and rebuilding
+/// cross a batch boundary and reproduce the frame byte for byte.
+#[test]
+fn many_blocks_with_their_own_tables_are_rebuilt() {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    let n = 12_000;
+    for i in 0..n {
+        let last = u8::from(i + 1 == n);
+        frame.extend_from_slice(&[0x44 | last, 0, 0, 8, 0x61, 1, 0x54, 1, 0, 0, 1]);
+    }
+    let plain = vec![b'a'; 4 * n];
+    assert_eq!(zstd::decode_all(&frame[..]).unwrap(), plain);
+    round_trip(&frame, &plain);
+}
