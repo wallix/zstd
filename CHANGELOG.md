@@ -6,6 +6,11 @@ share one version.
 
 ## [Unreleased]
 
+### Changed
+
+- Huffman-coded literals decode faster: `Fast` frames 7–8% with AVX2 and 2% with
+  the portable decoder. `FastDecode` frames, whose literals are raw, are unchanged.
+
 ## [0.11.4] - 2026-12-18
 
 ### Fixed
