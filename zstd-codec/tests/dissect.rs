@@ -33,6 +33,14 @@ fn round_trip(frame: &[u8], plain: &[u8]) {
     let mut out = Vec::new();
     f.rebuild(plain, &mut out).unwrap();
     assert!(out == frame, "rebuilt frame differs");
+    #[cfg(feature = "std")]
+    for threads in [2, 3, 8] {
+        let (g, _) = Frame::dissect_parallel(frame, threads).unwrap();
+        assert!(g == f, "frame dissected on {threads} threads differs");
+        out.clear();
+        f.rebuild_parallel(plain, &mut out, threads).unwrap();
+        assert!(out == frame, "frame rebuilt on {threads} threads differs");
+    }
 }
 
 #[test]

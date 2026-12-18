@@ -144,6 +144,11 @@ Decode `&src[..len]` separately. With those bytes, `frame.rebuild(content, &mut 
 appends supported frames byte for byte. For sequences, reconstruction uses the
 same initial FSE states as `zstd-codec` and libzstd.
 
+With `std`, `Frame::dissect_parallel(src, threads)` returns the same `(frame, len)` and
+`frame.rebuild_parallel(content, &mut out, threads)` appends the same bytes.
+Both use at most `threads` threads and run on the calling thread for 0 or 1. With
+more than two, `rebuild_parallel` hashes the content for the checksum on one of them.
+
 ## Dictionaries
 
 Use a formatted Zstandard dictionary or raw content shared by the encoder and

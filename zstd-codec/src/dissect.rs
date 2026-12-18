@@ -62,8 +62,11 @@ impl Block {
                 sequences,
                 ..
             } => {
-                lits_header(literals)?.regen
-                    + sequences.iter().map(|s| s.len as usize).sum::<usize>()
+                let mut len = lits_header(literals)?.regen;
+                for s in sequences {
+                    len = len.checked_add(s.len as usize).ok_or(Error::Corrupt)?;
+                }
+                len
             }
         })
     }
@@ -97,8 +100,26 @@ impl<'a> Back<'a> {
     }
 
     /// The next `n` bits, at most 32. Bits before the start read as zeros.
+    #[inline]
     fn read(&mut self, n: u32) -> u32 {
         let lo = self.pos - i64::from(n);
+        if lo >= 0 {
+            // An 8-byte word starting at byte `lo / 8` covers all `n` bits
+            // because `lo % 8 + n <= 39`.
+            let at = (lo >> 3) as usize;
+            let word = match self.s.get(at..).and_then(|s| s.first_chunk::<8>()) {
+                Some(&w) => u64::from_le_bytes(w),
+                None => {
+                    let mut w = [0u8; 8];
+                    for (i, x) in w.iter_mut().enumerate() {
+                        *x = self.s.get(at + i).copied().unwrap_or(0);
+                    }
+                    u64::from_le_bytes(w)
+                }
+            };
+            self.pos = lo;
+            return ((word >> (lo & 7)) & ((1u64 << n) - 1)) as u32;
+        }
         let mut v = 0u32;
         for i in (lo.max(0)..self.pos).rev() {
             let bit = self
@@ -434,7 +455,11 @@ fn seq_header(b: &[u8]) -> Result<(usize, [Table; 3], usize), Error> {
             PREDEFINED => Table::Predefined,
             SINGLE => {
                 pos += 1;
-                Table::Single(byte(pos - 1)? as u8)
+                let s = byte(pos - 1)?;
+                if s >= LIMITS[f].1 {
+                    return Err(Error::Corrupt);
+                }
+                Table::Single(s as u8)
             }
             DESCRIBED => {
                 let (max_log, codes) = LIMITS[f];
@@ -467,6 +492,22 @@ impl Frame {
     /// Returns the structure and byte length of the frame at the start of `src`.
     /// Rejects frames with a dictionary ID field. Does not verify the checksum.
     pub fn dissect(src: &[u8]) -> Result<(Frame, usize), Error> {
+        Self::dissect_on(src, 1)
+    }
+
+    /// Decodes block sequences on up to `threads` worker threads. The result matches
+    /// [`Frame::dissect`], including errors. The calling thread handles all blocks
+    /// for `threads <= 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS cannot start a worker thread.
+    #[cfg(feature = "std")]
+    pub fn dissect_parallel(src: &[u8], threads: usize) -> Result<(Frame, usize), Error> {
+        Self::dissect_on(src, threads)
+    }
+
+    fn dissect_on(src: &[u8], threads: usize) -> Result<(Frame, usize), Error> {
         let magic = src.get(..4).ok_or(Error::Corrupt)?;
         if u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]) != MAGIC {
             return Err(Error::Corrupt);
@@ -480,7 +521,9 @@ impl Frame {
         let checksum = d & 4 != 0;
         let mut pos = hl;
         let mut blocks = Vec::new();
-        let mut prev: [Option<Dec>; 3] = [None, None, None];
+        let mut tables = Decs::default();
+        // Each entry holds a block index, sequence bitstream, count and table indices.
+        let mut streams = Vec::new();
         loop {
             let bh = le24(src.get(pos..).ok_or(Error::Corrupt)?)?;
             pos += 3;
@@ -501,7 +544,11 @@ impl Frame {
                 }
                 2 => {
                     let body = src.get(pos..pos + size).ok_or(Error::Corrupt)?;
-                    blocks.push(compressed(body, &mut prev)?);
+                    let (b, stream) = compressed(body, &mut tables)?;
+                    if let Some((stream, n, t)) = stream {
+                        streams.push((blocks.len(), stream, n, t));
+                    }
+                    blocks.push(b);
                     pos += size;
                 }
                 _ => return Err(Error::Corrupt),
@@ -513,6 +560,19 @@ impl Frame {
         if checksum {
             src.get(pos..pos + 4).ok_or(Error::Corrupt)?;
             pos += 4;
+        }
+        let decs = &tables.all;
+        let decoded = map(&streams, threads, &|&(_, stream, n, t)| {
+            let [ll, of, ml] = t.map(|i| decs.get(i));
+            let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
+                return Err(Error::Corrupt);
+            };
+            sequences(stream, n, ll, of, ml)
+        });
+        for (&(i, ..), seqs) in streams.iter().zip(decoded) {
+            if let Some(Block::Compressed { sequences, .. }) = blocks.get_mut(i) {
+                *sequences = seqs?;
+            }
         }
         Ok((
             Frame {
@@ -531,60 +591,274 @@ impl Frame {
 
     /// Appends the rebuilt frame to `out`. Pass the original decoded bytes as `content`.
     pub fn rebuild(&self, content: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-        out.extend_from_slice(&self.header);
-        let mut huf: Option<[u32; 256]> = None;
-        let mut prev: [Option<FseEnc>; 3] = [None, None, None];
+        self.rebuild_on(content, out, 1)
+    }
+
+    /// Encodes blocks on up to `threads` worker threads. This method appends the same
+    /// bytes and returns the same errors as [`Frame::rebuild`]. The calling thread
+    /// handles all work for `threads <= 1`. Otherwise, an extra thread computes the
+    /// optional content checksum.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS cannot start a worker or checksum thread.
+    #[cfg(feature = "std")]
+    pub fn rebuild_parallel(
+        &self,
+        content: &[u8],
+        out: &mut Vec<u8>,
+        threads: usize,
+    ) -> Result<(), Error> {
+        self.rebuild_on(content, out, threads)
+    }
+
+    fn rebuild_on(&self, content: &[u8], out: &mut Vec<u8>, threads: usize) -> Result<(), Error> {
+        // Blocks can reuse earlier Huffman and FSE tables. One pass in frame order
+        // resolves those tables so workers can encode blocks independently.
+        let mut hufs: Vec<[u32; 256]> = Vec::new();
+        let mut encs = Encs::default();
+        let mut huf = None;
+        let mut jobs = Vec::with_capacity(self.blocks.len());
         let mut pos = 0usize;
-        let n = self.blocks.len();
-        let mut body = Vec::new();
-        for (i, b) in self.blocks.iter().enumerate() {
-            let last = u32::from(i + 1 == n);
-            let (kind, size) = match b {
-                Block::Raw(len) => {
-                    let len = *len as usize;
-                    body.clear();
-                    body.extend_from_slice(content.get(pos..pos + len).ok_or(Error::Corrupt)?);
-                    pos += len;
-                    (0, len)
+        for b in &self.blocks {
+            let mut fse = None;
+            if let Block::Compressed {
+                literals,
+                tables,
+                sequences,
+            } = b
+            {
+                let lh = lits_header(literals)?;
+                if lh.kind == COMPRESSED {
+                    hufs.push(huf_table(literals.get(lh.len..).ok_or(Error::Corrupt)?)?);
+                    huf = Some(hufs.len() - 1);
                 }
-                Block::Rle(byte, len) => {
-                    let len = *len as usize;
-                    let run = content.get(pos..pos + len).ok_or(Error::Corrupt)?;
-                    if run.iter().any(|x| x != byte) {
-                        return Err(Error::Corrupt);
-                    }
-                    body.clear();
-                    body.push(*byte);
-                    pos += len;
-                    (1, len)
+                let (n, t, hl) = seq_header(tables)?;
+                if hl != tables.len() || n != sequences.len() {
+                    return Err(Error::Corrupt);
                 }
-                Block::Compressed {
-                    literals,
-                    tables,
-                    sequences,
-                } => {
-                    body.clear();
-                    pos = block(
-                        literals, tables, sequences, content, pos, &mut huf, &mut prev, &mut body,
-                    )?;
-                    (2, body.len())
+                if n > 0 {
+                    fse = Some(encs.update(t)?);
                 }
-            };
-            let h = last | kind << 1 | (size as u32) << 3;
-            out.extend_from_slice(&h.to_le_bytes()[..3]);
-            out.extend_from_slice(&body);
+            }
+            jobs.push((b, pos, huf, fse));
+            pos = pos.checked_add(b.content_len()?).ok_or(Error::Corrupt)?;
         }
         if pos != content.len() {
             return Err(Error::Corrupt);
         }
-        if self.checksum {
-            out.extend_from_slice(&(xxh64(content) as u32).to_le_bytes());
+        let encs = &encs.all;
+        let encode_all = |threads| {
+            map(&jobs, threads, &|&(b, start, huf, fse)| {
+                let huf = huf.and_then(|i| hufs.get(i));
+                let fse = match fse {
+                    Some(t) => {
+                        let [ll, of, ml] = t.map(|i| encs.get(i));
+                        let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else {
+                            return Err(Error::Corrupt);
+                        };
+                        Some([ll, of, ml])
+                    }
+                    None => None,
+                };
+                encode(b, content, start, huf, fse)
+            })
+        };
+        let checksum = || self.checksum.then(|| xxh64(content) as u32);
+        // One of the threads hashes the content while the others encode the blocks.
+        #[cfg(feature = "std")]
+        let (bodies, sum) = if threads > 2 && self.checksum {
+            std::thread::scope(|scope| {
+                match std::thread::Builder::new().spawn_scoped(scope, checksum) {
+                    Ok(sum) => {
+                        let bodies = encode_all(threads - 1);
+                        let sum = sum.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                        (bodies, sum)
+                    }
+                    Err(_) => (encode_all(threads), checksum()),
+                }
+            })
+        } else {
+            (encode_all(threads), checksum())
+        };
+        #[cfg(not(feature = "std"))]
+        let (bodies, sum) = (encode_all(threads), checksum());
+        let mut size = self.header.len() + 4;
+        for (_, _, body) in bodies.iter().flatten() {
+            size += 3 + body.len();
+        }
+        out.reserve(size);
+        out.extend_from_slice(&self.header);
+        let n = bodies.len();
+        for (i, body) in bodies.into_iter().enumerate() {
+            let (kind, size, body) = body?;
+            let last = u32::from(i + 1 == n);
+            let h = last | kind << 1 | (size as u32) << 3;
+            out.extend_from_slice(&h.to_le_bytes()[..3]);
+            out.extend_from_slice(&body);
+        }
+        if let Some(sum) = sum {
+            out.extend_from_slice(&sum.to_le_bytes());
         }
         Ok(())
     }
 }
 
-fn compressed(body: &[u8], prev: &mut [Option<Dec>; 3]) -> Result<Block, Error> {
+/// Returns the results of `f` in input order. With `std`, up to `threads` workers
+/// process contiguous chunks.
+fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: &(dyn Fn(&T) -> R + Sync)) -> Vec<R> {
+    #[cfg(feature = "std")]
+    if threads > 1 && items.len() > 1 {
+        let per = items.len().div_ceil(threads.min(items.len()));
+        return std::thread::scope(|scope| {
+            let runs: Vec<_> = items
+                .chunks(per)
+                .map(|run| {
+                    let work = move || run.iter().map(f).collect::<Vec<R>>();
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, work)
+                        .map_err(|_| run)
+                })
+                .collect();
+            runs.into_iter()
+                .flat_map(|h| match h {
+                    Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    // The system refused a thread: the caller maps the run.
+                    Err(run) => run.iter().map(f).collect(),
+                })
+                .collect()
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = threads; // Without `std`, the caller processes all items.
+    items.iter().map(f).collect()
+}
+
+/// `Decs` tracks the frame's FSE decoding tables and each field's current table.
+#[derive(Default)]
+struct Decs {
+    all: Vec<Dec>,
+    now: [Option<usize>; 3],
+    predefined: [Option<usize>; 3],
+}
+
+impl Decs {
+    /// Resolves the block's table modes to indices in LL, OF, ML order.
+    fn update(&mut self, t: [Table; 3]) -> Result<[usize; 3], Error> {
+        for (f, t) in t.into_iter().enumerate() {
+            let i = match t {
+                Table::Predefined => match self.predefined[f] {
+                    Some(i) => i,
+                    None => {
+                        self.all
+                            .push(Dec::build(default_counts(f), DEFAULT_LOG[f])?);
+                        self.predefined[f] = Some(self.all.len() - 1);
+                        self.all.len() - 1
+                    }
+                },
+                Table::Single(s) => {
+                    self.all.push(Dec::single(s));
+                    self.all.len() - 1
+                }
+                Table::Described(c, log) => {
+                    self.all.push(Dec::build(&c, log)?);
+                    self.all.len() - 1
+                }
+                Table::Repeat => self.now[f].ok_or(Error::Corrupt)?,
+            };
+            self.now[f] = Some(i);
+        }
+        match self.now {
+            [Some(ll), Some(of), Some(ml)] => Ok([ll, of, ml]),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
+/// `Encs` tracks the frame's FSE encoding tables and each field's current table.
+#[derive(Default)]
+struct Encs {
+    all: Vec<FseEnc>,
+    now: [Option<usize>; 3],
+    predefined: [Option<usize>; 3],
+}
+
+impl Encs {
+    /// Resolves the block's table modes to indices in LL, OF, ML order.
+    fn update(&mut self, t: [Table; 3]) -> Result<[usize; 3], Error> {
+        for (f, t) in t.into_iter().enumerate() {
+            let mut new = |build: &dyn Fn(&mut FseEnc)| {
+                let mut e = FseEnc::new();
+                build(&mut e);
+                self.all.push(e);
+                self.all.len() - 1
+            };
+            let i = match t {
+                Table::Predefined => match self.predefined[f] {
+                    Some(i) => i,
+                    None => {
+                        let i = new(&|e| e.build(default_counts(f), DEFAULT_LOG[f]));
+                        self.predefined[f] = Some(i);
+                        i
+                    }
+                },
+                Table::Single(s) => new(&|e| e.single(usize::from(s))),
+                Table::Described(c, log) => new(&|e| e.build(&c, log)),
+                Table::Repeat => self.now[f].ok_or(Error::Corrupt)?,
+            };
+            self.now[f] = Some(i);
+        }
+        match self.now {
+            [Some(ll), Some(of), Some(ml)] => Ok([ll, of, ml]),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
+/// Returns the block type, size field and encoded body. For RLE, the size field
+/// gives the run length.
+fn encode(
+    b: &Block,
+    content: &[u8],
+    start: usize,
+    huf: Option<&[u32; 256]>,
+    fse: Option<[&FseEnc; 3]>,
+) -> Result<(u32, usize, Vec<u8>), Error> {
+    Ok(match b {
+        Block::Raw(len) => {
+            let len = *len as usize;
+            let body = content.get(start..start + len).ok_or(Error::Corrupt)?;
+            (0, len, body.to_vec())
+        }
+        Block::Rle(byte, len) => {
+            let len = *len as usize;
+            let run = content.get(start..start + len).ok_or(Error::Corrupt)?;
+            if run.iter().any(|x| x != byte) {
+                return Err(Error::Corrupt);
+            }
+            (1, len, alloc::vec![*byte])
+        }
+        Block::Compressed {
+            literals,
+            tables,
+            sequences,
+        } => {
+            let mut body = Vec::new();
+            block(
+                literals, tables, sequences, content, start, huf, fse, &mut body,
+            )?;
+            (2, body.len(), body)
+        }
+    })
+}
+
+/// Returns a compressed block with an empty sequence list. If the count is nonzero,
+/// the second value holds the sequence bitstream, count and table indices.
+#[allow(clippy::type_complexity)]
+fn compressed<'a>(
+    body: &'a [u8],
+    decs: &mut Decs,
+) -> Result<(Block, Option<(&'a [u8], usize, [usize; 3])>), Error> {
     let lh = lits_header(body)?;
     let (kept, skip) = match lh.kind {
         RAW => (lh.len, lh.regen),
@@ -604,28 +878,29 @@ fn compressed(body: &[u8], prev: &mut [Option<Dec>; 3]) -> Result<Block, Error> 
     let (n, t, hl) = seq_header(rest)?;
     let tables = rest[..hl].to_vec();
     let stream = &rest[hl..];
-    let mut sequences = Vec::with_capacity(n);
+    let b = Block::Compressed {
+        literals,
+        tables,
+        sequences: Vec::new(),
+    };
     if n == 0 {
         if !stream.is_empty() {
             return Err(Error::Corrupt);
         }
-        return Ok(Block::Compressed {
-            literals,
-            tables,
-            sequences,
-        });
+        return Ok((b, None));
     }
-    for (f, t) in t.into_iter().enumerate() {
-        prev[f] = Some(match t {
-            Table::Predefined => Dec::build(default_counts(f), DEFAULT_LOG[f])?,
-            Table::Single(s) => Dec::single(s),
-            Table::Described(c, log) => Dec::build(&c, log)?,
-            Table::Repeat => prev[f].take().ok_or(Error::Corrupt)?,
-        });
-    }
-    let [Some(llt), Some(oft), Some(mlt)] = &*prev else {
-        return Err(Error::Corrupt);
-    };
+    Ok((b, Some((stream, n, decs.update(t)?))))
+}
+
+/// Decodes `n` sequences. They must consume the entire bitstream.
+fn sequences(
+    stream: &[u8],
+    n: usize,
+    llt: &Dec,
+    oft: &Dec,
+    mlt: &Dec,
+) -> Result<Vec<Sequence>, Error> {
+    let mut sequences = Vec::with_capacity(n);
     let mut r = Back::new(stream)?;
     let mut ll = r.read(llt.log);
     let mut of = r.read(oft.log);
@@ -655,11 +930,7 @@ fn compressed(body: &[u8], prev: &mut [Option<Dec>; 3]) -> Result<Block, Error> 
     if r.pos != 0 {
         return Err(Error::Corrupt);
     }
-    Ok(Block::Compressed {
-        literals,
-        tables,
-        sequences,
-    })
+    Ok(sequences)
 }
 
 /// Index of the last length code whose base is at most `v`.
@@ -675,8 +946,8 @@ fn block(
     seqs: &[Sequence],
     content: &[u8],
     start: usize,
-    huf: &mut Option<[u32; 256]>,
-    prev: &mut [Option<FseEnc>; 3],
+    huf: Option<&[u32; 256]>,
+    fse: Option<[&FseEnc; 3]>,
     body: &mut Vec<u8>,
 ) -> Result<usize, Error> {
     let lh = lits_header(literals)?;
@@ -707,9 +978,8 @@ fn block(
             if lh.kind == COMPRESSED {
                 let d = literals.get(lh.len..).ok_or(Error::Corrupt)?;
                 desc = d.len();
-                *huf = Some(huf_table(d)?);
             }
-            let tab = huf.as_ref().ok_or(Error::Corrupt)?;
+            let tab = huf.ok_or(Error::Corrupt)?;
             let mut buf = alloc::vec![0u8; 4 * (lits.len().div_ceil(4) * 11 / 8 + 16)];
             let streams = if lh.streams == 1 {
                 let n = huf_stream(tab, &lits, &mut buf).ok_or(Error::Corrupt)?;
@@ -731,7 +1001,7 @@ fn block(
             }
         }
     }
-    let (n, t, hl) = seq_header(tables)?;
+    let (n, _, hl) = seq_header(tables)?;
     if hl != tables.len() || n != seqs.len() {
         return Err(Error::Corrupt);
     }
@@ -739,19 +1009,7 @@ fn block(
     if n == 0 {
         return Ok(pos);
     }
-    for (f, t) in t.into_iter().enumerate() {
-        let mut e = FseEnc::new();
-        match t {
-            Table::Predefined => e.build(default_counts(f), DEFAULT_LOG[f]),
-            Table::Single(s) => e.single(usize::from(s)),
-            Table::Described(c, log) => e.build(&c, log),
-            Table::Repeat => e = prev[f].take().ok_or(Error::Corrupt)?,
-        }
-        prev[f] = Some(e);
-    }
-    let [Some(llt), Some(oft), Some(mlt)] = &*prev else {
-        return Err(Error::Corrupt);
-    };
+    let [llt, oft, mlt] = fse.ok_or(Error::Corrupt)?;
     let mut codes = Vec::with_capacity(n);
     for s in seqs {
         if s.len < 3 || s.off == 0 {
@@ -805,6 +1063,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// An RLE table's symbol must be one its field has: 64 is past every field's.
+    #[test]
+    fn rle_symbols_past_the_field_are_corrupt() {
+        let f = Frame {
+            header: Vec::new(),
+            blocks: alloc::vec![Block::Compressed {
+                literals: alloc::vec![0],
+                tables: alloc::vec![1, 0x40, 64],
+                sequences: Vec::new(),
+            }],
+            checksum: false,
+        };
+        assert!(f.rebuild(&[], &mut Vec::new()).is_err());
+        assert!(seq_header(&[1, 0x40, 64]).is_err());
+        assert!(seq_header(&[1, 0x40, 31]).is_ok());
+    }
 
     /// A count from 0x7F00 on takes three bytes: 0xFF, then the count less 0x7F00.
     #[test]

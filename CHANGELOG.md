@@ -6,6 +6,18 @@ share one version.
 
 ## [Unreleased]
 
+### Added
+
+- With `std`, `Frame::dissect_parallel` returns the same frame and byte count as
+  `Frame::dissect`. `Frame::rebuild_parallel` appends the same bytes as `Frame::rebuild`.
+  Both use at most the requested number of threads. With `threads = 48` on a 169 MB
+  frame, dissection time fell from 3.2 s to 0.22 s and rebuild time from 3.3 s to 0.42 s.
+
+### Changed
+
+- `Frame::dissect` reads sequence bitstreams a word at a time. On the same frame,
+  single-threaded dissection took half the time (1.6 s, down from 3.2 s).
+
 ## [0.11.1] - 2026-12-18
 
 ### Added
