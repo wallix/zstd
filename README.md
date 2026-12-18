@@ -177,25 +177,30 @@ depend on the host; compare the columns with each other rather than with other
 machines. Encoding and decoding used the AVX2 loops `zstd-codec-cpu` selects,
 except in the portable column, which uses the loops `Decoder::new` uses.
 Libzstd is version 1.6.0, via the `zstd` crate. Ratio is uncompressed size
-divided by compressed size. Speeds are MB/s of uncompressed data, the best of
-three runs of five passes.
+divided by compressed size. The tables report the best of three runs of five passes
+in MB/s of uncompressed data (1 MB = 10^6 bytes). The current `bench` example times
+only one pass per run for `Better`, `Best` and their libzstd counterparts.
 
-Encoding, each row against the libzstd level closest in speed:
+Each frame holds a whole file (17.7 MB on average) or a slice of up to 1 MiB or
+64 KiB. Higher ratios and speeds are better.
 
-| Frame size | Level | libzstd level | Ratio | libzstd ratio | Encode | libzstd encode |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
+Each row pairs a `zstd-codec` level with the closest libzstd level in encoding speed
+among those tested.
+
+| Frames | Level | libzstd level | Ratio | libzstd ratio | Enc. MB/s | libzstd enc. MB/s |
+| --- | --- | :---: | ---: | ---: | ---: | ---: |
 | whole files | `FastDecode` | 1 | 2.454 | 2.894 | 582 | 570 |
-| whole files (avg 17.7 MB) | `Fast` | 1 | 2.910 | 2.894 | 605 | 570 |
+| whole files | `Fast` | 1 | 2.910 | 2.894 | 605 | 570 |
+| whole files | `Better` | 3 | 3.223 | 3.205 | 352 | 333 |
+| whole files | `Best` | 9 | 3.533 | 3.587 | 91 | 76 |
 | 1 MiB | `FastDecode` | 1 | 2.354 | 2.881 | 607 | 604 |
 | 1 MiB | `Fast` | 1 | 2.891 | 2.881 | 607 | 604 |
 | 64 KiB | `FastDecode` | 1 | 2.096 | 2.764 | 611 | 582 |
 | 64 KiB | `Fast` | 1 | 2.774 | 2.764 | 604 | 582 |
-| whole files | `Better` | 3 | 3.223 | 3.205 | 352 | 333 |
-| whole files | `Best` | 9 | 3.533 | 3.587 | 91 | 76 |
 
-Decoding, each row decoding the same `zstd-codec` frames with both libraries:
+Both libraries decode the same `zstd-codec` frames in each row.
 
-| Frame size | Level | Decode (AVX2) | Decode (portable) | libzstd decode |
+| Frames | Level | Decode AVX2, MB/s | Decode portable, MB/s | libzstd decode, MB/s |
 | --- | --- | ---: | ---: | ---: |
 | whole files | `FastDecode` | 3563 | 3157 | 3231 |
 | whole files | `Fast` | 2072 | 1769 | 1929 |
@@ -226,13 +231,25 @@ within this table. Times are medians of three runs in seconds, except for
 `Max` (one run). All frames decoded with libzstd 1.5.7. The portable loops and
 all thread counts produced identical bytes.
 
-| Archive (MB) | `Best` | `Strong` | `Max` | `Best` s | `Strong` s, 1/2/4 threads | `Max` s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 42.6 | 15,570,215 | 12,001,344 | 10,372,850 | 0.62 | 0.96 / 0.74 / 0.52 | 19.2 |
-| 89.8 | 53,520,599 | 45,699,102 | 44,233,838 | 0.96 | 1.44 / 1.12 / 0.84 | 38.0 |
-| 137.8 | 33,287,462 | 32,074,111 | 28,883,095 | 1.66 | 2.81 / 1.89 / 1.43 | 59.1 |
-| 225.5 | 69,466,400 | 54,854,611 | 49,921,330 | 3.13 | 4.81 / 3.57 / 2.96 | 94.0 |
-| total | 171,844,676 | 144,629,168 | 133,411,113 | 6.36 | 10.02 / 7.32 / 5.74 | 210.4 |
+Smaller compressed sizes are better. Percentages show the change from `Best`.
+
+| `data.tar`, MB | `Best` | `Strong` | `Max` |
+| ---: | ---: | ---: | ---: |
+| 42.6 | 15.57 | 12.00 (−22.9%) | 10.37 (−33.4%) |
+| 89.8 | 53.52 | 45.70 (−14.6%) | 44.23 (−17.4%) |
+| 137.8 | 33.29 | 32.07 (−3.6%) | 28.88 (−13.2%) |
+| 225.5 | 69.47 | 54.85 (−21.0%) | 49.92 (−28.1%) |
+| **595.7** | **171.84** | **144.63 (−15.8%)** | **133.41 (−22.4%)** |
+
+The table shows encoding times in seconds. Each encoder uses one thread unless noted.
+
+| `data.tar`, MB | `Best` | `Strong` | `Strong`, 2 threads | `Strong`, 4 threads | `Max` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 42.6 | 0.62 | 0.96 | 0.74 | 0.52 | 19.2 |
+| 89.8 | 0.96 | 1.44 | 1.12 | 0.84 | 38.0 |
+| 137.8 | 1.66 | 2.81 | 1.89 | 1.43 | 59.1 |
+| 225.5 | 3.13 | 4.81 | 3.57 | 2.96 | 94.0 |
+| **595.7** | **6.36** | **10.02** | **7.32** | **5.74** | **210.4** |
 
 Across all four archives, `Strong` wrote 15.8% fewer bytes than `Best` and took
 1.6 times as long on one thread and 0.9 times as long on four. `Max` wrote
