@@ -6,6 +6,8 @@ share one version.
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-18
+
 ### Changed
 
 - Huffman-coded literals decode faster: `Fast` frames 7–8% with AVX2 and 2% with
@@ -126,7 +128,8 @@ share one version.
 - Encoded frames and trained dictionaries are byte-stable throughout 0.9.x.
 - `zstd-codec-cpu`: runtime selection of portable or x86-64-v3 encoders and decoders.
 
-[Unreleased]: https://github.com/wallix/zstd/compare/v0.11.4...HEAD
+[Unreleased]: https://github.com/wallix/zstd/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/wallix/zstd/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/wallix/zstd/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/wallix/zstd/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/wallix/zstd/compare/v0.11.1...v0.11.2
