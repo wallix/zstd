@@ -76,6 +76,7 @@ implementation elsewhere. Import codec types such as `Level` and `Writer` from
 ## Command line
 
 `cargo install zstd-codec-cli` installs `zc`. It accepts a subset of `zstd` options.
+GitHub releases include static `zc` binaries for Linux.
 The [CLI guide](zstd-codec-cli/README.md) maps levels 1–19 to the codec levels below.
 
 - `zc -19 data.tar` compresses `data.tar` to `data.tar.zst`.

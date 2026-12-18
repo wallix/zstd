@@ -11,6 +11,7 @@ share one version.
 - `zstd-codec-cli` installs `zc`. It accepts a subset of `zstd` options and maps
   levels 1–19 to `zstd-codec` levels. `zc` finishes writing each regular output
   file before moving it into place.
+- GitHub releases include static `zc` binaries for x86-64 and AArch64 Linux.
 
 ### Fixed
 

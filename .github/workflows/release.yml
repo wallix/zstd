@@ -4,10 +4,11 @@ name: Release
 # Cargo.lock and date the CHANGELOG section. Push to `release` with
 # `release X.Y.Z` as the final commit.
 #
-# prepare checks the version, the changelog and ancestry. After quality.yml
-# passes, promote fast-forwards main and pushes vX.Y.Z. publish attaches
-# the SBOMs to the GitHub release, then publishes zstd-codec, zstd-codec-cpu
-# and zstd-codec-cli to crates.io in that order.
+# prepare checks the version, changelog and ancestry. Once quality and
+# binaries pass, promote fast-forwards main and pushes vX.Y.Z.
+# publish attaches the SBOMs and static zc archives to the GitHub release,
+# then publishes zstd-codec, zstd-codec-cpu and zstd-codec-cli to crates.io
+# in that order.
 #
 # Fix a rejected candidate and push again. After tagging, retry only
 # the failed or cancelled job. A full rerun rejects the existing tag.
@@ -35,7 +36,8 @@ env:
   CARGO_TERM_COLOR: always
 
 # Actions are SHA-pinned. checkout 3d3c42e5 = v7.0.1 ·
-# upload-artifact cf430e03 = v7.0.2 · attest-build-provenance 4d101475 = v4.2.2.
+# upload-artifact cf430e03 = v7.0.2 · download-artifact 9000827c = v8.0.2 ·
+# attest-build-provenance 4d101475 = v4.2.2.
 jobs:
   prepare:
     # Branch deletion reports the default branch's SHA.
@@ -93,9 +95,87 @@ jobs:
     needs: [prepare]
     uses: ./.github/workflows/quality.yml
 
+  # Each Linux runner builds a static zc binary for its own architecture.
+  # tar uses the candidate's commit time for every entry.
+  binaries:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      NAME: zc-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$TARGET"
+
+      - name: Build zc
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo +stable build --locked --release -p zstd-codec-cli --target "$TARGET"
+
+      - name: Check the binary
+        run: |
+          set -euo pipefail
+          zc="target/$TARGET/release/zc"
+          file "$zc"
+          # file says "static-pie linked" on x86_64, "statically linked" on aarch64.
+          file "$zc" | grep -Eq 'static(-pie|ally) linked' ||
+            { echo "zc is not statically linked" >&2; exit 1; }
+          [ "$("$zc" -V)" = "zc $VERSION" ] ||
+            { echo "zc -V does not print zc $VERSION" >&2; exit 1; }
+          head -c 4000000 /dev/urandom > "$RUNNER_TEMP/data"
+          "$zc" -19 -c "$RUNNER_TEMP/data" | "$zc" -dc | cmp - "$RUNNER_TEMP/data"
+
+      - name: Package zc
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/$NAME"
+          cp "target/$TARGET/release/zc" LICENSE zstd-codec-cli/README.md "dist/$NAME/"
+          # zc links these crates statically: their licenses and notices travel with it.
+          cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > "$RUNNER_TEMP/meta.json"
+          cargo +stable tree --locked -p zstd-codec-cli -e normal --target "$TARGET" \
+            --prefix none -f '{p}' | grep -v ' (/' | sed 's/ (\*)$//' | sort -u |
+            while read -r crate version; do
+              version=${version#v}
+              dir=$(jq -er --arg n "$crate" --arg v "$version" \
+                '.packages[] | select(.name == $n and .version == $v) | .manifest_path' \
+                "$RUNNER_TEMP/meta.json" | xargs dirname)
+              to="dist/$NAME/licenses/$crate-$version"
+              mkdir -p "$to"
+              find "$dir" -maxdepth 1 -type f \
+                \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) \
+                -exec cp {} "$to/" \;
+              [ -n "$(ls -A "$to")" ] || { echo "$crate $version has no license file" >&2; exit 1; }
+            done
+          cd dist
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rwX,go=rX \
+            --mtime="@$(git log -1 --format=%ct)" -cf - "$NAME" | gzip -9n > "$NAME.tar.gz"
+          sha256sum "$NAME.tar.gz" | tee "$NAME.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            dist/${{ env.NAME }}.tar.gz
+            dist/${{ env.NAME }}.sha256
+          if-no-files-found: error
+
   # Advance main before tagging, so a retry can finish an interrupted promotion.
   promote:
-    needs: [prepare, quality]
+    needs: [prepare, quality, binaries]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -142,7 +222,7 @@ jobs:
           git push origin "refs/tags/$TAG"
 
   publish:
-    needs: [prepare, promote]
+    needs: [prepare, promote, binaries]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
@@ -198,7 +278,23 @@ jobs:
           mkdir -p sbom
           mv zstd-codec/zstd-codec.cdx.json zstd-codec-cpu/zstd-codec-cpu.cdx.json \
             zstd-codec-cli/zstd-codec-cli.cdx.json sbom/
-          cd sbom && sha256sum *.cdx.json > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Download the zc archives
+        if: steps.release.outputs.public != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zc-linux-*
+          path: sbom
+          merge-multiple: true
+
+      - name: Check the assets
+        if: steps.release.outputs.public != 'true'
+        run: |
+          set -euo pipefail
+          cd sbom
+          for arch in x86_64 aarch64; do sha256sum -c "zc-linux-$arch.sha256"; done
+          rm zc-linux-*.sha256
+          sha256sum *.cdx.json zc-linux-*.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       # The CHANGELOG section is the release body.
       - name: Write the release notes
@@ -215,7 +311,7 @@ jobs:
         # A draft until its assets and attestation are in.
         run: |
           set -euo pipefail
-          assets=(sbom/*.cdx.json sbom/SHA256SUMS.txt)
+          assets=(sbom/*.cdx.json sbom/zc-linux-*.tar.gz sbom/SHA256SUMS.txt)
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             [ "$draft" = true ] ||
               { echo "$TAG became public since the tag check; retry publish" >&2; exit 1; }
@@ -225,12 +321,14 @@ jobs:
               --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
-      # The attestation ties each SBOM to the candidate commit and workflow.
+      # The attestation links SBOMs and archives to the commit and workflow.
       - name: Attest build provenance
         if: steps.release.outputs.public != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: sbom/*.cdx.json
+          subject-path: |
+            sbom/*.cdx.json
+            sbom/zc-linux-*.tar.gz
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.release.outputs.public != 'true'

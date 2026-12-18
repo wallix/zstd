@@ -2,8 +2,14 @@
 
 `zc` compresses and decompresses Zstandard files with `zstd-codec`. It accepts a
 subset of `zstd` options and runs without libzstd. libzstd can decode frames from
-`zc`. `zc` forbids `unsafe` code and allocates with
+`zc`. The CLI forbids `unsafe` code and allocates with
 [rsalloc](https://github.com/wallix/rsalloc), a Rust port of mimalloc.
+
+[GitHub releases](https://github.com/wallix/zstd/releases) include static Linux
+binaries in `zc-linux-x86_64.tar.gz` and `zc-linux-aarch64.tar.gz`.
+`SHA256SUMS.txt` lists both hashes. One build provenance attestation covers
+both archives. `gh attestation verify zc-linux-x86_64.tar.gz -R wallix/zstd`
+verifies the x86-64 archive.
 
 ```sh
 cargo install zstd-codec-cli
