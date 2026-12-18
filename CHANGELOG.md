@@ -6,6 +6,8 @@ share one version.
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-18
+
 ### Fixed
 
 - `zstd-codec-cli` ships `LICENSE` and `NOTICE`, which version 0.11.3 omitted.
@@ -119,7 +121,8 @@ share one version.
 - Encoded frames and trained dictionaries are byte-stable throughout 0.9.x.
 - `zstd-codec-cpu`: runtime selection of portable or x86-64-v3 encoders and decoders.
 
-[Unreleased]: https://github.com/wallix/zstd/compare/v0.11.3...HEAD
+[Unreleased]: https://github.com/wallix/zstd/compare/v0.11.4...HEAD
+[0.11.4]: https://github.com/wallix/zstd/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/wallix/zstd/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/wallix/zstd/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/wallix/zstd/compare/v0.11.0...v0.11.1
