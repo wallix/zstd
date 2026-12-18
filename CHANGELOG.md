@@ -6,6 +6,10 @@ share one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `zstd-codec-cli` ships `LICENSE` and `NOTICE`, which version 0.11.3 omitted.
+
 ## [0.11.3] - 2026-12-18
 
 ### Added
