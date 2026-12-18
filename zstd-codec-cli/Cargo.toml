@@ -1,0 +1,28 @@
+[package]
+name = "zstd-codec-cli"
+description = "zc, a Zstandard command-line tool built on zstd-codec without C"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["zstd", "zstandard", "compression", "cli"]
+categories = ["compression", "command-line-utilities"]
+
+[[bin]]
+name = "zc"
+path = "src/main.rs"
+
+[dependencies]
+# zc uses rsalloc as its global allocator on every target.
+rsalloc = "0.2"
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
+
+[dev-dependencies]
+zstd.workspace = true
+
+[lints]
+workspace = true

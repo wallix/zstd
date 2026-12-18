@@ -6,8 +6,8 @@ name: Release
 #
 # prepare checks the version, the changelog and ancestry. After quality.yml
 # passes, promote fast-forwards main and pushes vX.Y.Z. publish attaches
-# both SBOMs to the GitHub release, then publishes zstd-codec and
-# zstd-codec-cpu to crates.io.
+# the SBOMs to the GitHub release, then publishes zstd-codec, zstd-codec-cpu
+# and zstd-codec-cli to crates.io in that order.
 #
 # Fix a rejected candidate and push again. After tagging, retry only
 # the failed or cancelled job. A full rerun rejects the existing tag.
@@ -67,9 +67,11 @@ jobs:
             echo "$tag is already released; bump the version in Cargo.toml for a new release" >&2
             exit 1
           fi
-          # zstd-codec-cpu is published against this requirement.
-          grep -Fxq "zstd-codec = { path = \"zstd-codec\", version = \"$version\" }" Cargo.toml ||
-            { echo "the zstd-codec workspace dependency is not at version $version" >&2; exit 1; }
+          # zstd-codec-cpu and zstd-codec-cli inherit these version requirements.
+          for dep in zstd-codec zstd-codec-cpu; do
+            grep -Fxq "$dep = { path = \"$dep\", version = \"$version\" }" Cargo.toml ||
+              { echo "workspace dependency $dep must use $version" >&2; exit 1; }
+          done
           grep -qE "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md ||
             { echo "CHANGELOG.md has no dated '## [$version] - YYYY-MM-DD' section" >&2; exit 1; }
           notes=$(awk -v v="$version" -f .github/release-notes.awk CHANGELOG.md)
@@ -186,7 +188,7 @@ jobs:
 
       # One SBOM per crate, from the committed Cargo.lock, records the
       # dependencies the release was built against. One workspace run writes
-      # both beside the manifests; move them out so `cargo publish` sees a
+      # them beside the manifests. The move to sbom/ gives `cargo publish` a
       # clean tree.
       - name: Generate the SBOMs
         if: steps.release.outputs.public != 'true'
@@ -194,7 +196,8 @@ jobs:
           set -euo pipefail
           cargo +stable cyclonedx --format json --all-features --spec-version 1.5
           mkdir -p sbom
-          mv zstd-codec/zstd-codec.cdx.json zstd-codec-cpu/zstd-codec-cpu.cdx.json sbom/
+          mv zstd-codec/zstd-codec.cdx.json zstd-codec-cpu/zstd-codec-cpu.cdx.json \
+            zstd-codec-cli/zstd-codec-cli.cdx.json sbom/
           cd sbom && sha256sum *.cdx.json > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       # The CHANGELOG section is the release body.
@@ -222,7 +225,7 @@ jobs:
               --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
-      # Attest both SBOMs against the candidate commit and workflow.
+      # The attestation ties each SBOM to the candidate commit and workflow.
       - name: Attest build provenance
         if: steps.release.outputs.public != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -242,7 +245,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release edit "$TAG" --draft=false
 
-      # zstd-codec first: zstd-codec-cpu requires that version in the index.
+      # Each dependency must reach the index before the crates that use it.
       # A version already on crates.io is skipped, so a retry resumes a
       # half-done publication. Any answer but 200 or 404 stops the job.
       - name: Publish to crates.io
@@ -250,7 +253,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          for crate in zstd-codec zstd-codec-cpu; do
+          for crate in zstd-codec zstd-codec-cpu zstd-codec-cli; do
             status=$(curl -sS -o /dev/null -w '%{http_code}' -A "$crate release (cargo publish)" \
               "https://crates.io/api/v1/crates/$crate/$VERSION")
             case $status in

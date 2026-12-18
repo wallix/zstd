@@ -70,6 +70,6 @@ jobs:
       - name: Install Rust 1.88
         run: rustup toolchain install 1.88.0 --profile minimal
       - name: Build
-        run: cargo +1.88.0 build --locked --workspace --lib
+        run: cargo +1.88.0 build --locked --workspace --lib --bins
       - name: Build without std
         run: cargo +1.88.0 build --locked -p zstd-codec --no-default-features --lib

@@ -1,9 +1,9 @@
 //! Times compression of one file at one level and checks the round trip.
 //! Used for the README's `Strong` and `Max` measurements.
 //!
-//! `cargo run --release -p zstd-codec-cpu --example zc -- <level> <input> <output> [threads] [portable]`
+//! `cargo run --release -p zstd-codec-cpu --example level_bench -- <level> <input> <output> [threads] [portable]`
 //!
-//! Choose `fastdecode`, `fast`, `better`, `best`, `strong` or `max`. The thread count
+//! Choose `fast-decode`, `fast`, `better`, `best`, `strong` or `max`. The thread count
 //! defaults to 1 and goes to `Encoder::compress_parallel`. Pass `portable` to use
 //! portable loops in place of those selected by `zstd_codec_cpu::encoder`.
 //! Reports frame size in bytes, encoding time in seconds and retained memory
@@ -19,10 +19,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert!(
         (4..=6).contains(&args.len()),
-        "zc <level> <input> <output> [threads] [portable]"
+        "level_bench <level> <input> <output> [threads] [portable]"
     );
     let level = match args[1].as_str() {
-        "fastdecode" => Level::FastDecode,
+        "fast-decode" => Level::FastDecode,
         "fast" => Level::Fast,
         "better" => Level::Better,
         "best" => Level::Best,

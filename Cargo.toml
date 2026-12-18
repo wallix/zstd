@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["zstd-codec", "zstd-codec-cpu"]
+members = ["zstd-codec", "zstd-codec-cpu", "zstd-codec-cli"]
 
 [workspace.package]
 version = "0.11.2"
@@ -12,6 +12,7 @@ authors = ["Vincent Vanackere <vvanackere@wallix.com>"]
 
 [workspace.dependencies]
 zstd-codec = { path = "zstd-codec", version = "0.11.2" }
+zstd-codec-cpu = { path = "zstd-codec-cpu", version = "0.11.2" }
 zstd = "0.14"
 
 # Tests run the codec over megabytes; unoptimized they take minutes.

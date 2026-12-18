@@ -6,6 +6,12 @@ share one version.
 
 ## [Unreleased]
 
+### Added
+
+- `zstd-codec-cli` installs `zc`. It accepts a subset of `zstd` options and maps
+  levels 1–19 to `zstd-codec` levels. `zc` finishes writing each regular output
+  file before moving it into place.
+
 ### Fixed
 
 - `Frame::rebuild` returns `Error::Corrupt` if an FSE table lacks a sequence code.

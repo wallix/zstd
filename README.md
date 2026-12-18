@@ -73,6 +73,15 @@ them before its unsafe calls to the specialized constructors and falls back to t
 implementation elsewhere. Import codec types such as `Level` and `Writer` from
 `zstd_codec`.
 
+## Command line
+
+`cargo install zstd-codec-cli` installs `zc`. It accepts a subset of `zstd` options.
+The [CLI guide](zstd-codec-cli/README.md) maps levels 1–19 to the codec levels below.
+
+- `zc -19 data.tar` compresses `data.tar` to `data.tar.zst`.
+- `zc -d data.tar.zst` restores `data.tar` unless it already exists.
+- `tar -cf - dir | zc -12` compresses a stream. Redirect stdout to a file or pipe.
+
 ## Compression levels
 
 | Level | When to use it | Search window |
@@ -235,7 +244,7 @@ the process, input and output included, was 77–293 MiB at `Strong` on one thre
 27–45 MiB more on four, and 343–555 MiB at `Max`.
 
 To reproduce, run
-`cargo run --release -p zstd-codec-cpu --example zc -- strong data.tar data.tar.zst 4`.
+`cargo run --release -p zstd-codec-cpu --example level_bench -- strong data.tar data.tar.zst 4`.
 The arguments specify the level, input, output and thread count. Append
 `portable` for the portable loops.
 
